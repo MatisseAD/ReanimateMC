@@ -9,6 +9,7 @@ import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * PlaceholderAPI expansion for ReanimateMC.
@@ -45,7 +46,7 @@ public final class PlaceholderHook extends PlaceholderExpansion {
     public String onPlaceholderRequest(Player player, @NotNull String params) {
         if (player == null) return "";
 
-        switch (params.toLowerCase()) {
+        switch (params.toLowerCase(Locale.ROOT)) {
             case "is_ko":
                 return String.valueOf(koManager.isKO(player));
 
@@ -62,7 +63,7 @@ public final class PlaceholderHook extends PlaceholderExpansion {
             case "npc_type": {
                 List<ReanimatorNPC> npcs = npcSummonManager.getPlayerSummons(player);
                 if (npcs.isEmpty()) return "none";
-                return npcs.get(0).getType().name().toLowerCase();
+                return npcs.get(0).getType().name().toLowerCase(Locale.ROOT);
             }
 
             case "npc_time_remaining": {

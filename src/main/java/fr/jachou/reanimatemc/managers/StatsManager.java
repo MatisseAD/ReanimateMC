@@ -3,39 +3,38 @@ package fr.jachou.reanimatemc.managers;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
-import java.io.IOException;
+import java.util.List;
 
-public class StatsManager {
-    private final JavaPlugin plugin;
-    private final File file;
+public final class StatsManager {
+    private final YamlDataFile file;
     private final YamlConfiguration config;
 
     private int knockoutCount;
     private int reviveCount;
+    private boolean dirty;
 
     public StatsManager(JavaPlugin plugin) {
-        this.plugin = plugin;
-        this.file = new File(plugin.getDataFolder(), "stats.yml");
-        if (!file.exists()) {
-            try {
-                file.createNewFile();
-            } catch (IOException ignored) {
+        this.file = new YamlDataFile(plugin, "stats.yml");
+        this.config = file.load(yaml -> {
+            for (String key : List.of("knockouts", "revives")) {
+                if (yaml.contains(key) && (!yaml.isInt(key) || yaml.getInt(key) < 0)) {
+                    throw new IllegalArgumentException("Invalid counter " + key);
+                }
             }
-        }
-        this.config = YamlConfiguration.loadConfiguration(file);
+        });
         this.knockoutCount = config.getInt("knockouts", 0);
         this.reviveCount = config.getInt("revives", 0);
+        plugin.getServer().getScheduler().runTaskTimer(plugin, this::flush, 600L, 600L);
     }
 
     public void addKnockout() {
         knockoutCount++;
-        save();
+        dirty = true;
     }
 
     public void addRevive() {
         reviveCount++;
-        save();
+        dirty = true;
     }
 
     public int getKnockoutCount() {
@@ -46,12 +45,10 @@ public class StatsManager {
         return reviveCount;
     }
 
-    private void save() {
+    public void flush() {
+        if (!dirty) return;
         config.set("knockouts", knockoutCount);
         config.set("revives", reviveCount);
-        try {
-            config.save(file);
-        } catch (IOException ignored) {
-        }
+        if (file.save(config)) dirty = false;
     }
 }

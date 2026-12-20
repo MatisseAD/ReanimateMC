@@ -40,6 +40,17 @@ public class NPCDamageListener implements Listener {
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onTarget(org.bukkit.event.entity.EntityTargetEvent event) {
+        if (event.getTarget() == null || !(event.getEntity() instanceof IronGolem)) return;
+        ReanimatorNPC npc = npcSummonManager.getNPCByEntity(event.getEntity());
+        if (npc != null && (npc.getType() == ReanimatorNPC.ReanimatorType.HEALER
+                || npc.getOwnerId().equals(event.getTarget().getUniqueId())
+                || npcSummonManager.getNPCByEntity(event.getTarget()) != null)) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onEntityDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof IronGolem)) return;
         IronGolem golem = (IronGolem) event.getEntity();
@@ -87,7 +98,12 @@ public class NPCDamageListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler
+    public void onUnload(org.bukkit.event.world.EntitiesUnloadEvent event) {
+        event.getEntities().forEach(npcSummonManager::onUnload);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onEntityDeath(EntityDeathEvent event) {
         if (!(event.getEntity() instanceof IronGolem)) return;
         IronGolem golem = (IronGolem) event.getEntity();

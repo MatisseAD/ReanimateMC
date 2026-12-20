@@ -16,9 +16,16 @@ public class UpdateNotifier {
     }
 
     public void notifyIfOutdated() {
-        String game = Bukkit.getBukkitVersion(); // ex: 1.21.1-R0.1-SNAPSHOT
-        Optional<UpdateInfo> info = checker.check(game);
-        info.ifPresent(this::broadcast);
+        check(result -> result.ifPresent(this::broadcast));
+    }
+
+    private void check(java.util.function.Consumer<Optional<UpdateInfo>> callback) {
+        ReanimateMC plugin = ReanimateMC.getInstance();
+        String game = Bukkit.getBukkitVersion();
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            Optional<UpdateInfo> result = checker.check(game);
+            if (plugin.isEnabled()) Bukkit.getScheduler().runTask(plugin, () -> callback.accept(result));
+        });
     }
 
     private void broadcast(UpdateInfo info) {
@@ -39,8 +46,7 @@ public class UpdateNotifier {
     }
 
     public void notifySenderIfOutdated(CommandSender sender) {
-        String game = Bukkit.getBukkitVersion();
-        checker.check(game).ifPresentOrElse(
+        check(result -> result.ifPresentOrElse(
                 info -> {
                     String updateMsg = ReanimateMC.lang.get("update_command_available",
                             "version", info.latestVersion,
@@ -51,6 +57,6 @@ public class UpdateNotifier {
                     String upToDateMsg = ReanimateMC.lang.get("update_up_to_date");
                     sender.sendMessage(ChatColor.GRAY + upToDateMsg);
                 }
-        );
+        ));
     }
 }

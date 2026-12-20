@@ -1,139 +1,59 @@
 package fr.jachou.reanimatemc.managers;
 
 import fr.jachou.reanimatemc.data.ReanimatorNPC;
-import fr.jachou.reanimatemc.data.ReanimatorNPC.ReanimatorType;
-import org.bukkit.Bukkit;
+import fr.jachou.reanimatemc.data.SavedNPC;
 import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.entity.Player;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.UUID;
-import java.util.logging.Level;
+import java.util.*;
 
-/**
- * Serializes active NPCs to {@code npc_data.yml} on server shutdown and
- * restores them on startup for owners who are online.
- *
- * <p>Each entry stores: owner UUID, owner name, NPC type, remaining lifetime
- * in seconds (0 = unlimited), and the target player UUID if set.
- *
- * <p>Entries whose owner is offline at load time are discarded silently.
- * Entries with 0 remaining seconds (already expired) are also discarded.
- */
-public class NPCPersistenceManager {
-
-    private static final String FILE_NAME = "npc_data.yml";
-    private static final String KEY_NPCS  = "npcs";
-
-    private final JavaPlugin plugin;
-    private final File dataFile;
+/** Keep offline owners' entries across successive restarts. */
+public final class NPCPersistenceManager {
+    private final YamlDataFile dataFile;
+    private final Map<UUID, List<SavedNPC>> pending = new HashMap<>();
 
     public NPCPersistenceManager(JavaPlugin plugin) {
-        this.plugin   = plugin;
-        this.dataFile = new File(plugin.getDataFolder(), FILE_NAME);
-    }
-
-    // ── Save ──────────────────────────────────────────────────────────────────
-
-    /**
-     * Serializes {@code npcs} to disk. Called from {@code NPCSummonManager.cleanup()}.
-     */
-    public void save(Iterable<ReanimatorNPC> npcs) {
-        YamlConfiguration yaml = new YamlConfiguration();
-        List<Object> entries   = new ArrayList<>();
-        long now = System.currentTimeMillis();
-
-        for (ReanimatorNPC npc : npcs) {
-            if (!npc.isValid()) continue;
-            long expiresAt = npc.getExpiresAt(); // epoch ms, 0 = unlimited
-            if (expiresAt > 0 && (expiresAt - now) < 5000) continue;
-
-            YamlConfiguration entry = new YamlConfiguration();
-            entry.set("owner",     npc.getOwnerId().toString());
-            entry.set("ownerName", npc.getOwnerName());
-            entry.set("type",      npc.getType().name());
-            entry.set("expiresAt", expiresAt); // absolute epoch ms
-            if (npc.getTargetPlayerId() != null) {
-                entry.set("target", npc.getTargetPlayerId().toString());
+        dataFile = new YamlDataFile(plugin, "npc_data.yml");
+        dataFile.load(yaml -> {
+            if (yaml.getKeys(false).isEmpty()) return;
+            List<?> entries = yaml.getList("npcs");
+            if (entries == null) throw new IllegalArgumentException("Missing NPC list");
+            List<SavedNPC> parsed = new ArrayList<>();
+            for (Object entry : entries) {
+                if (!(entry instanceof Map<?, ?> row)) throw new IllegalArgumentException("Invalid NPC entry");
+                SavedNPC saved = SavedNPC.read(row);
+                ReanimatorNPC.ReanimatorType.valueOf(saved.type());
+                if (!saved.expired(System.currentTimeMillis())) parsed.add(saved);
             }
-            entries.add(entry);
-        }
-
-        yaml.set(KEY_NPCS, entries);
-        try {
-            yaml.save(dataFile);
-        } catch (IOException e) {
-            plugin.getLogger().log(Level.WARNING, "[ReanimateMC] Failed to save NPC data.", e);
-        }
+            parsed.forEach(this::queue);
+        });
     }
 
-    // ── Load ──────────────────────────────────────────────────────────────────
+    public void queue(SavedNPC saved) {
+        pending.computeIfAbsent(saved.owner(), k -> new ArrayList<>()).add(saved);
+    }
 
-    /**
-     * Reads persisted NPC entries and returns a list of {@link PendingRestore}
-     * records. Caller is responsible for actually summoning them.
-     *
-     * <p>Entries whose owner is offline or whose remaining time has elapsed
-     * are filtered out here.
-     */
-    public List<PendingRestore> load() {
-        List<PendingRestore> result = new ArrayList<>();
-        if (!dataFile.exists()) return result;
+    public List<SavedNPC> take(UUID owner) {
+        List<SavedNPC> result = pending.remove(owner);
+        return result == null ? List.of() : result;
+    }
 
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(dataFile);
-        List<?> raw = yaml.getList(KEY_NPCS);
-        if (raw == null) return result;
+    public static SavedNPC snapshot(ReanimatorNPC npc) {
+        double hp = npc.getEntity() instanceof LivingEntity entity ? entity.getHealth() : -1;
+        return new SavedNPC(npc.getOwnerId(), npc.getType().name(), npc.getExpiresAt(), npc.getTargetPlayerId(), hp);
+    }
 
+    public void save(Iterable<ReanimatorNPC> npcs) {
         long now = System.currentTimeMillis();
-
-        for (Object obj : raw) {
-            if (!(obj instanceof YamlConfiguration)) continue;
-            YamlConfiguration entry = (YamlConfiguration) obj;
-            try {
-                UUID ownerId    = UUID.fromString(entry.getString("owner", ""));
-                String ownerName= entry.getString("ownerName", "unknown");
-                ReanimatorType type = ReanimatorType.valueOf(entry.getString("type", "GOLEM"));
-                long expiresAt  = entry.getLong("expiresAt", 0L);
-                String targetStr= entry.getString("target");
-                UUID targetId   = targetStr != null ? UUID.fromString(targetStr) : null;
-
-                // Filter entries that expired while the server was down or owner was offline
-                if (expiresAt > 0 && expiresAt <= now) continue;
-
-                // Compute remaining seconds from absolute timestamp
-                long remainingSeconds = expiresAt > 0 ? (expiresAt - now) / 1000L : 0L;
-                if (remainingSeconds == 1) continue; // < 1s left — not worth restoring
-
-                Player owner = Bukkit.getPlayer(ownerId);
-                if (owner == null || !owner.isOnline()) continue;
-
-                result.add(new PendingRestore(owner, type, remainingSeconds, targetId));
-            } catch (IllegalArgumentException ignored) { }
+        List<Map<String, Object>> entries = new ArrayList<>();
+        pending.values().stream().flatMap(List::stream).filter(saved -> !saved.expired(now))
+                .map(SavedNPC::serialize).forEach(entries::add);
+        for (ReanimatorNPC npc : npcs) {
+            if (npc.isValid() && !npc.isExpired() && !npc.getEntity().isDead()) entries.add(snapshot(npc).serialize());
         }
-
-        // Clear file after successful load
-        try { new YamlConfiguration().save(dataFile); } catch (IOException ignored) { }
-
-        return result;
-    }
-
-    // ── DTO ───────────────────────────────────────────────────────────────────
-
-    public static final class PendingRestore {
-        public final Player owner;
-        public final ReanimatorType type;
-        public final long lifetimeSeconds; // 0 = unlimited
-        public final UUID targetId;
-
-        public PendingRestore(Player owner, ReanimatorType type, long lifetimeSeconds, UUID targetId) {
-            this.owner           = owner;
-            this.type            = type;
-            this.lifetimeSeconds = lifetimeSeconds;
-            this.targetId        = targetId;
-        }
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.set("npcs", entries);
+        dataFile.save(yaml);
     }
 }

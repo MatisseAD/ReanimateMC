@@ -2,12 +2,12 @@ package fr.jachou.reanimatemc.listeners;
 
 import fr.jachou.reanimatemc.ReanimateMC;
 import fr.jachou.reanimatemc.managers.KOManager;
+import fr.jachou.reanimatemc.data.KOData;
 import fr.jachou.reanimatemc.managers.LootManager;
 import fr.jachou.reanimatemc.utils.Utils;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -19,20 +19,37 @@ import org.bukkit.util.RayTraceResult;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 
 public class ReanimationListener implements Listener {
-    private KOManager koManager;
+    private final KOManager koManager;
     private final Map<UUID, BukkitTask> activeReviveTasks = new HashMap<>();
-    private final Map<UUID, Long>       lastInteract      = new HashMap<>();
-    private final Map<UUID, org.bukkit.Location> reviverPositions = new HashMap<>();
+    private final Map<UUID, Long> nextRescue = new HashMap<>();
+    private final Map<UUID, Long> nextRescuer = new HashMap<>();
+
+    private boolean coolingDown(Player rescuer, Player target) {
+        long now = System.currentTimeMillis();
+        long deadline = Math.max(nextRescue.getOrDefault(target.getUniqueId(), 0L),
+                nextRescuer.getOrDefault(rescuer.getUniqueId(), 0L));
+        if (deadline <= now) return false;
+        rescuer.sendMessage(ChatColor.RED + ReanimateMC.lang.get("revive_cooldown",
+                "time", String.valueOf(1 + (deadline - now - 1) / 1000)));
+        return true;
+    }
+
+    private void cooldown(Map<UUID, Long> deadlines, UUID id, String path) {
+        int seconds = ReanimateMC.getInstance().getConfig().getInt(path);
+        if (seconds <= 0) return;
+        long deadline = System.currentTimeMillis() + seconds * 1000L;
+        deadlines.put(id, deadline);
+        Bukkit.getScheduler().runTaskLater(ReanimateMC.getInstance(), () -> deadlines.remove(id, deadline), seconds * 20L);
+    }
 
     public ReanimationListener(KOManager koManager) {
         this.koManager = koManager;
     }
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void onPlayerInteractEntity(PlayerInteractEntityEvent event) {
         if (!(event.getRightClicked() instanceof Player)) return;
 
@@ -41,18 +58,21 @@ public class ReanimationListener implements Listener {
         Player target = (Player) event.getRightClicked();
         Player reviver = event.getPlayer();
 
-        long now = System.currentTimeMillis();
-        Long last = lastInteract.get(reviver.getUniqueId());
-        if (last != null && now - last < 5) {
-            return;
-        }
-        lastInteract.put(reviver.getUniqueId(), now);
-
         // Ignore NPCs
         if (Utils.isNPC(target) || Utils.isNPC(reviver)) return;
 
         // Only interact with KO players
-        if (!koManager.isKO(target)) return;
+        if (!koManager.isKO(target) || koManager.isKO(reviver)) return;
+        if (!reviver.isSneaking() && reviver.getInventory().getItemInMainHand().getType().isAir()
+                && LootManager.canLoot(reviver, target)) {
+            event.setCancelled(true);
+            LootManager.startLoot(reviver, target);
+            return;
+        }
+        if (!reviver.hasPermission("reanimatemc.revive")) {
+            reviver.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission"));
+            return;
+        }
 
         // Must be sneaking
         if (!reviver.isSneaking()) {
@@ -62,9 +82,11 @@ public class ReanimationListener implements Listener {
 
         // Check if reviver is already running a revive task
         if (activeReviveTasks.containsKey(reviver.getUniqueId())) {
-            reviver.sendMessage(ChatColor.YELLOW + "You are already reviving someone!");
+            reviver.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("npc_already_reviving"));
             return;
         }
+
+        if (coolingDown(reviver, target)) return;
 
         // Check required item (if configured)
         boolean requireSpecial = ReanimateMC.getInstance().getConfig()
@@ -74,7 +96,7 @@ public class ReanimationListener implements Listener {
         ItemStack inHand = reviver.getInventory().getItemInMainHand();
 
         if (requireSpecial) {
-            if (inHand == null || !inHand.getType().toString().equalsIgnoreCase(requiredItemName)) {
+            if (inHand.getType().isAir() || !inHand.getType().toString().equalsIgnoreCase(requiredItemName)) {
                 reviver.sendMessage(ChatColor.RED +
                         ReanimateMC.lang.get("special_item_required", "item", requiredItemName));
                 return;
@@ -84,12 +106,7 @@ public class ReanimationListener implements Listener {
         // All preliminary checks passed. Begin the holding process.
         int durationTicks = ReanimateMC.getInstance().getConfig()
                 .getInt("reanimation.duration_ticks", 100);
-        // Capture the stack in hand now; we will consume one at the end if successful
-        ItemStack requiredStack = requireSpecial ? inHand.clone() : null;
-
-        // We also need to remember the reviver and target for each tick
-        StartReviveTask task = new StartReviveTask(reviver, target, requiredItemName, requiredStack,
-                durationTicks);
+        StartReviveTask task = new StartReviveTask(reviver, target, requireSpecial ? inHand.getType() : null, durationTicks);
         BukkitTask bukkitTask = Bukkit.getScheduler().runTaskTimer(
                 ReanimateMC.getInstance(),
                 task,
@@ -100,7 +117,6 @@ public class ReanimationListener implements Listener {
 
         // Store so we can cancel if needed
         activeReviveTasks.put(reviver.getUniqueId(), bukkitTask);
-        reviverPositions.put(reviver.getUniqueId(), reviver.getLocation().clone());
         reviver.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("revive_start"));
     }
 
@@ -112,18 +128,20 @@ public class ReanimationListener implements Listener {
     private class StartReviveTask implements Runnable {
         private final Player reviver;
         private final Player target;
-        private final String requiredItemName;
-        private final ItemStack requiredStack; // clone of original stack to compare type
+        private final KOData session;
+        private final org.bukkit.Location startPos;
+        private final Material requiredItem;
         private final int totalTicks;
         private int ticksElapsed = 0;
         private BukkitTask taskRef;
 
-        StartReviveTask(Player reviver, Player target, String requiredItemName, ItemStack requiredStack, int totalTicks) {
+        StartReviveTask(Player reviver, Player target, Material requiredItem, int totalTicks) {
             this.reviver = reviver;
             this.target = target;
-            this.requiredItemName = requiredItemName;
-            this.requiredStack = requiredStack;
-            this.totalTicks = totalTicks;
+            this.requiredItem = requiredItem;
+            this.session = koManager.getKOData(target);
+            this.startPos = reviver.getLocation();
+            this.totalTicks = Math.max(1, totalTicks);
         }
 
         void setTaskReference(BukkitTask ref) {
@@ -132,12 +150,11 @@ public class ReanimationListener implements Listener {
 
         @Override
         public void run() {
-            if (!reviver.isOnline() || !target.isOnline()) {
-                cancelRevive("Revival canceled: player logged off.");
-                return;
-            }
-            if (!koManager.isKO(target)) {
-                cancelRevive("Revival canceled: target is no longer KO.");
+            if (!reviver.isOnline() || !target.isOnline() || reviver.isDead() || target.isDead()
+                    || koManager.isKO(reviver) || koManager.getKOData(target) != session
+                    || reviver.getWorld() != target.getWorld() || !reviver.hasPermission("reanimatemc.revive")
+                    || !reviver.hasLineOfSight(target)) {
+                cancelRevive(ReanimateMC.lang.get("revive_cancelled"));
                 return;
             }
             if (!reviver.isSneaking()) {
@@ -146,21 +163,13 @@ public class ReanimationListener implements Listener {
             }
 
             // Reviver must stay still
-            org.bukkit.Location startPos = reviverPositions.get(reviver.getUniqueId());
-            if (startPos != null) {
-                org.bukkit.Location cur = reviver.getLocation();
-                if (Math.abs(cur.getX() - startPos.getX()) > 0.05
-                        || Math.abs(cur.getZ() - startPos.getZ()) > 0.05) {
-                    cancelRevive(ReanimateMC.lang.get("revive_cancelled_moved"));
-                    return;
-                }
+            if (reviver.getWorld() != startPos.getWorld() || startPos.distanceSquared(reviver.getLocation()) > 0.0025) {
+                cancelRevive(ReanimateMC.lang.get("revive_cancelled_moved"));
+                return;
             }
-            if (requiredStack != null) {
-                ItemStack current = reviver.getInventory().getItemInMainHand();
-                if (current == null || !current.getType().toString().equalsIgnoreCase(requiredItemName)) {
-                    cancelRevive("Revival canceled: you no longer hold the required item.");
-                    return;
-                }
+            if (requiredItem != null && reviver.getInventory().getItemInMainHand().getType() != requiredItem) {
+                cancelRevive(ReanimateMC.lang.get("special_item_required", "item", requiredItem.name()));
+                return;
             }
 
             RayTraceResult ray = reviver.getWorld().rayTraceEntities(
@@ -171,28 +180,23 @@ public class ReanimationListener implements Listener {
             );
             if (ray == null || !(ray.getHitEntity() instanceof Player)
                     || !((Player) ray.getHitEntity()).getUniqueId().equals(target.getUniqueId())) {
-                cancelRevive("Revival canceled: you looked away from the target.");
+                cancelRevive(ReanimateMC.lang.get("revive_cancelled"));
                 return;
             }
 
             ticksElapsed++;
             int percent = (int) (((double) ticksElapsed / totalTicks) * 100);
             Utils.sendActionBar(reviver,
-                    ChatColor.YELLOW + "Reviving... " + percent + "%");
+                    ChatColor.YELLOW + ReanimateMC.lang.get("actionbar_revive_progress", "percent", percent + "%"));
 
             if (ticksElapsed >= totalTicks) {
-                if (requiredStack != null) {
-                    ItemStack inHandNow = reviver.getInventory().getItemInMainHand();
-                    if (inHandNow != null && inHandNow.getType().toString().equalsIgnoreCase(requiredItemName)) {
-                        int newAmount = inHandNow.getAmount() - 1;
-                        if (newAmount <= 0) {
-                            reviver.getInventory().setItemInMainHand(null);
-                        } else {
-                            inHandNow.setAmount(newAmount);
-                            reviver.getInventory().setItemInMainHand(inHandNow);
-                        }
-                    }
+                if (requiredItem != null) {
+                    ItemStack stack = reviver.getInventory().getItemInMainHand();
+                    stack.setAmount(stack.getAmount() - 1);
+                    reviver.getInventory().setItemInMainHand(stack.getAmount() == 0 ? null : stack);
                 }
+                cooldown(nextRescue, target.getUniqueId(), "reanimation.cooldown");
+                cooldown(nextRescuer, reviver.getUniqueId(), "reanimation.revive_cooldown");
                 koManager.revive(target, reviver);
                 target.sendMessage(ChatColor.GREEN +
                         ReanimateMC.lang.get("revived_by", "player", reviver.getName()));
@@ -208,7 +212,6 @@ public class ReanimationListener implements Listener {
             if (reviver.isOnline()) reviver.sendMessage(ChatColor.RED + message);
             taskRef.cancel();
             activeReviveTasks.remove(reviver.getUniqueId());
-            reviverPositions.remove(reviver.getUniqueId());
         }
     }
 }

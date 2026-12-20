@@ -30,7 +30,8 @@ public class GolemBehavior implements NPCBehavior {
                 ? edbe.getDamager() : null;
         double radius = cfg("golem.combat_radius", 12.0);
         if (lastDamager instanceof LivingEntity le
-                && !le.getUniqueId().equals(mob.getUniqueId())
+                && le.isValid() && le.getWorld() == mob.getWorld()
+                && !(le instanceof IronGolem) && !le.equals(owner)
                 && mob.getLocation().distance(le.getLocation()) <= radius) {
             mob.setTarget(le);
             return;

@@ -1,7 +1,6 @@
 package fr.jachou.reanimatemc.behavior;
 
 import fr.jachou.reanimatemc.data.ReanimatorNPC;
-import org.bukkit.Location;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.entity.IronGolem;
@@ -18,7 +17,7 @@ import org.bukkit.entity.Player;
 public interface NPCBehavior {
 
     /**
-     * Called every 3 seconds (3 behavior ticks) when the NPC is idle — i.e. no
+     * Called every second for healers and every 3 seconds for combat NPCs when the NPC is idle — i.e. no
      * KO target is being chased. Handles type-specific scanning, auras, combat, etc.
      *
      * @param npc   the NPC data record

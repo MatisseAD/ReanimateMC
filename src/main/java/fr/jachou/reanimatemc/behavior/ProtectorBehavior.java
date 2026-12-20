@@ -29,7 +29,8 @@ public class ProtectorBehavior implements NPCBehavior {
         Entity lastDamager = owner.getLastDamageCause() instanceof org.bukkit.event.entity.EntityDamageByEntityEvent edbe
                 ? edbe.getDamager() : null;
         if (lastDamager instanceof LivingEntity le
-                && !le.getUniqueId().equals(mob.getUniqueId())
+                && le.isValid() && le.getWorld() == mob.getWorld()
+                && !(le instanceof IronGolem) && !le.equals(owner)
                 && mob.getLocation().distance(le.getLocation()) <= radius) {
             mob.setTarget(le);
             return;
@@ -39,7 +40,7 @@ public class ProtectorBehavior implements NPCBehavior {
         owner.getWorld()
                 .getNearbyEntities(mob.getLocation(), radius, radius, radius)
                 .stream()
-                .filter(e -> e instanceof LivingEntity)
+                .filter(e -> e instanceof Monster)
                 .filter(e -> !(e instanceof IronGolem))   // exclude allied golems
                 .filter(e -> !e.getUniqueId().equals(owner.getUniqueId()))
                 .filter(e -> !e.getUniqueId().equals(mob.getUniqueId()))
@@ -51,12 +52,7 @@ public class ProtectorBehavior implements NPCBehavior {
 
     @Override
     public void onSpawn(ReanimatorNPC npc, IronGolem golem) {
-        double maxHp = cfg("protector.max_hp", 200.0);
-        AttributeInstance attr = golem.getAttribute(Attribute.MAX_HEALTH);
-        if (attr != null) {
-            attr.setBaseValue(maxHp);
-            golem.setHealth(maxHp);
-        }
+        // Health is initialized for every NPC before NPCSummonedEvent.
     }
 
     @Override
@@ -67,7 +63,7 @@ public class ProtectorBehavior implements NPCBehavior {
         Location center = npc.getEntity().getLocation();
         center.getWorld().getNearbyEntities(center, 5, 5, 5).forEach(e -> {
             if (e instanceof Player && e.getUniqueId().equals(target.getUniqueId())) return;
-            if (!(e instanceof LivingEntity)) return;
+            if (!(e instanceof Monster)) return;
             Vector dir = e.getLocation().toVector().subtract(center.toVector());
             // Avoid NaN: skip entities at the exact same XZ position as the golem
             if (dir.getX() == 0 && dir.getZ() == 0) return;

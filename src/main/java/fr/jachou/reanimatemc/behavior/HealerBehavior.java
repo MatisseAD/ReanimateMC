@@ -16,7 +16,7 @@ import org.bukkit.scheduler.BukkitRunnable;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import fr.jachou.reanimatemc.utils.GameplayRules;
 
 /**
  * HEALER — support reanimator.
@@ -28,10 +28,7 @@ import java.util.stream.Collectors;
  *       beyond {@code periodic_heal_range}, move toward the most-injured target
  *       in range. Otherwise stay near owner.</li>
  *   <li>Heal tick (throttled by {@code periodic_heal_interval}).</li>
- *   <li>Continuous visual aura — a rotating HEART ring is shown whenever any
- *       healable target (owner or ally) is below max HP within
- *       {@code ally_heal_range}. Runs every behavior tick independently of the
- *       heal cooldown so the aura is always visible during active healing.</li>
+ *   <li>Visual aura on each periodic healing pulse.</li>
  * </ol>
  *
  * <p>Movement constraint — the healer will not pursue a KO'd ally beyond
@@ -71,201 +68,85 @@ public class HealerBehavior implements NPCBehavior {
 
     @Override
     public void onIdleTick(ReanimatorNPC npc, Mob mob, Player owner) {
-        double scanRadius     = cfg("healer.scan_radius", 16.0);
-        double auraHpThresh   = cfg("healer.aura_hp_threshold", 6.0);
-        double maxLeash       = cfg("healer.max_leash_distance", 12.0);
-        double lowHpThreshold = cfg("healer.low_hp_threshold", 16.0);
-        double allyHealRange  = cfg("healer.ally_heal_range", 12.0);
-
-        // ── 1. Never attack ───────────────────────────────────────────────────
         mob.setTarget(null);
+        npc.incrementIdleTick();
+        int interval = Math.max(1, (int) cfg("healer.periodic_heal_interval", 10));
+        boolean heal = npc.getIdleTick() % interval == 0;
+        if (!heal && npc.getIdleTick() % 3 != 0) return;
 
-        // ── 2. KO ally scan — populate targetPlayerId for NPCSummonManager ───
-        // Only set a target if the ally is within leash range from owner.
+        double scan = cfg("healer.scan_radius", 16);
+        double leash = cfg("healer.max_leash_distance", 12);
+        double range = cfg("healer.ally_heal_range", 12);
+        double radius = Math.max(scan, range);
+        Location here = mob.getLocation();
+        Location home = owner.getLocation();
+        var nearby = mob.getWorld().getNearbyEntities(here, radius, radius, radius);
+        List<Player> allies = nearby.stream()
+                .filter(Player.class::isInstance).map(Player.class::cast)
+                .filter(p -> p != owner && !p.isDead() && p.getGameMode() != GameMode.SPECTATOR)
+                .filter(p -> isAlly(owner, p))
+                .toList();
         if (npc.getTargetPlayerId() == null) {
-            owner.getWorld()
-                    .getNearbyEntities(mob.getLocation(), scanRadius, scanRadius, scanRadius)
-                    .stream()
-                    .filter(e -> e instanceof Player)
-                    .map(e -> (Player) e)
-                    .filter(p -> !p.getUniqueId().equals(owner.getUniqueId()))
-                    .filter(koManager::isKO)
-                    .filter(p -> p.getLocation().distance(owner.getLocation()) <= maxLeash)
-                    .min(Comparator.comparingDouble(p -> p.getLocation().distance(mob.getLocation())))
+            allies.stream().filter(koManager::isKO)
+                    .filter(p -> p.getLocation().distanceSquared(home) <= leash * leash)
+                    .filter(p -> p.getLocation().distanceSquared(here) <= scan * scan)
+                    .min(Comparator.comparingDouble(p -> p.getLocation().distanceSquared(here)))
                     .ifPresent(ko -> npc.setTargetPlayerId(ko.getUniqueId()));
         }
 
-        // ── 3. Move toward most-injured nearby target if they need healing ───
-        // This overrides the default followOwner in NPCSummonManager for
-        // the one tick where someone is injured and within leash range.
-        Player injuredTarget = findMostInjured(mob, owner, allyHealRange);
-        if (injuredTarget != null) {
-            double distToInjured = mob.getLocation().distance(injuredTarget.getLocation());
-            double distToOwner   = mob.getLocation().distance(owner.getLocation());
-            boolean injuredIsLow = injuredTarget.getHealth() < lowHpThreshold;
-
-            // Move toward injured target only if within leash and they are actually low
-            if (injuredIsLow && distToOwner <= maxLeash) {
-                mob.getPathfinder().moveTo(injuredTarget.getLocation());
-            }
-        }
-
-        // ── 4. Regeneration aura on owner when HP critically low ─────────────
-        boolean ownerLow = owner.getHealth() < auraHpThresh;
-        if (ownerLow && !npc.isHealerAuraActive()) {
-            owner.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 60, 0, true, true));
-            npc.setHealerAuraActive(true);
-        } else if (!ownerLow && npc.isHealerAuraActive()) {
-            npc.setHealerAuraActive(false);
-        }
-
-        // ── 5. Continuous visual aura — shown every idle tick when someone ────
-        // has less than max HP within range. Independent of heal cooldown.
-        if (cfgBool("healer.aura_particle_enabled", true)) {
-            boolean anyoneNeedsHeal = anyoneNeedsHeal(mob, owner, allyHealRange);
-            if (anyoneNeedsHeal) {
-                spawnHealAura(mob, (int) cfg("healer.aura_particle_radius", 3));
-            }
-        }
-
-        // ── 6. Periodic heal throttle ─────────────────────────────────────────
-        int interval        = (int) cfg("healer.periodic_heal_interval", 10.0);
-        int idleTicksNeeded = Math.max(1, interval / 3);
-        npc.incrementIdleTick();
-        if (npc.getIdleTick() % idleTicksNeeded != 0) return;
-
-        runHealTick(mob, owner, allyHealRange);
-    }
-
-    // ── Heal tick ─────────────────────────────────────────────────────────────
-
-    private void runHealTick(Mob mob, Player owner, double allyHealRange) {
-        double ownerHealAmount = cfg("healer.periodic_heal_amount", 2.0);
-        double ownerHealRange  = cfg("healer.periodic_heal_range", 8.0);
-        double allyHealAmount  = cfg("healer.ally_heal_amount", 1.0);
-        boolean healSelf       = cfgBool("healer.heal_self", true);
-        double selfHealAmount  = cfg("healer.self_heal_amount", 1.0);
-        boolean healGolems     = cfgBool("healer.heal_golems", true);
-        double golemHealAmount = cfg("healer.golem_heal_amount", 3.0);
-
-        // Owner
-        if (mob.getLocation().distance(owner.getLocation()) <= ownerHealRange) {
-            double ownerMax = Objects.requireNonNull(owner.getAttribute(Attribute.MAX_HEALTH)).getValue();
-            boolean healed = owner.getHealth() < ownerMax;
-            if (healed) {
-                owner.setHealth(Math.min(ownerMax, owner.getHealth() + ownerHealAmount));
-            }
-            // Particles on owner: always shown so the aura range is visible
-            owner.getWorld().spawnParticle(Particle.HEART,
-                    owner.getLocation().add(0, 1.5, 0), 4, 0.3, 0.2, 0.3);
-        }
-
-        // Allies
-        List<Player> allies = mob.getWorld()
-                .getNearbyEntities(mob.getLocation(), allyHealRange, allyHealRange, allyHealRange)
-                .stream()
-                .filter(e -> e instanceof Player)
-                .map(e -> (Player) e)
-                .filter(p -> !p.getUniqueId().equals(owner.getUniqueId()))
-                .filter(p -> !koManager.isKO(p))
-                .collect(Collectors.toList());
-
+        Player injured = owner.getHealth() < owner.getMaxHealth() ? owner : null;
+        double fraction = owner.getHealth() / owner.getMaxHealth();
         for (Player ally : allies) {
-            double allyMax = Objects.requireNonNull(ally.getAttribute(Attribute.MAX_HEALTH)).getValue();
-            boolean healed = ally.getHealth() < allyMax;
-            if (healed) {
-                ally.setHealth(Math.min(allyMax, ally.getHealth() + allyHealAmount));
+            if (koManager.isKO(ally) || ally.getLocation().distanceSquared(here) > range * range) continue;
+            double health = ally.getHealth() / ally.getMaxHealth();
+            if (health < fraction && ally.getLocation().distanceSquared(home) <= leash * leash) {
+                injured = ally;
+                fraction = health;
             }
-            // Particles on ally: always shown
-            ally.getWorld().spawnParticle(Particle.HAPPY_VILLAGER,
-                    ally.getLocation().add(0, 1.5, 0), 4, 0.3, 0.2, 0.3);
+            if (heal) heal(ally, cfg("healer.ally_heal_amount", 1));
         }
+        if (injured != null && injured.getHealth() < cfg("healer.low_hp_threshold", 16)
+                && here.distanceSquared(home) <= leash * leash) {
+            mob.getPathfinder().moveTo(injured.getLocation());
+        }
+        boolean low = owner.getHealth() < cfg("healer.aura_hp_threshold", 6);
+        if (low && !owner.hasPotionEffect(PotionEffectType.REGENERATION)) {
+            owner.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 60, 0, true, true));
+        }
+        npc.setHealerAuraActive(low);
+        if (!heal) return;
 
-        // Self
-        if (healSelf) {
-            LivingEntity self = (LivingEntity) mob;
-            double selfMax = Objects.requireNonNull(self.getAttribute(Attribute.MAX_HEALTH)).getValue();
-            if (self.getHealth() < selfMax) {
-                self.setHealth(Math.min(selfMax, self.getHealth() + selfHealAmount));
-                mob.getWorld().spawnParticle(Particle.HAPPY_VILLAGER,
-                        mob.getLocation().add(0, 2.2, 0), 2, 0.2, 0.1, 0.2);
+        if (here.distance(home) <= cfg("healer.periodic_heal_range", 8)) {
+            heal(owner, cfg("healer.periodic_heal_amount", 2));
+        }
+        if (cfgBool("healer.heal_self", true)) heal(mob, cfg("healer.self_heal_amount", 1));
+        if (cfgBool("healer.heal_golems", true)) {
+            var manager = ReanimateMC.getInstance().getNpcSummonManager();
+            for (var entity : nearby) {
+                if (!(entity instanceof IronGolem golem) || entity == mob || golem.isDead()
+                        || here.distanceSquared(entity.getLocation()) > range * range) continue;
+                ReanimatorNPC other = manager.getNPCByEntity(golem);
+                if (other == null) continue;
+                Player otherOwner = Bukkit.getPlayer(other.getOwnerId());
+                if (otherOwner != null && isAlly(owner, otherOwner)) heal(golem, cfg("healer.golem_heal_amount", 3));
             }
         }
-
-        // Allied golems
-        if (healGolems) {
-            mob.getWorld()
-                    .getNearbyEntities(mob.getLocation(), allyHealRange, allyHealRange, allyHealRange)
-                    .stream()
-                    .filter(e -> e instanceof IronGolem)
-                    .filter(e -> !e.getUniqueId().equals(mob.getUniqueId()))
-                    .map(e -> (IronGolem) e)
-                    .forEach(golem -> {
-                        double gMax = Objects.requireNonNull(
-                                golem.getAttribute(Attribute.MAX_HEALTH)).getValue();
-                        if (golem.getHealth() < gMax) {
-                            golem.setHealth(Math.min(gMax, golem.getHealth() + golemHealAmount));
-                            golem.getWorld().spawnParticle(Particle.HEART,
-                                    golem.getLocation().add(0, 2.5, 0), 2, 0.2, 0.1, 0.2);
-                        }
-                    });
+        if (cfgBool("healer.aura_particle_enabled", true)) {
+            spawnHealAura(mob, (int) cfg("healer.aura_particle_radius", 3));
         }
     }
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
-
-    /**
-     * Returns the player (owner or ally) with the lowest HP percentage within
-     * {@code range} blocks, or {@code null} if everyone is at max HP.
-     */
-    private Player findMostInjured(Mob mob, Player owner, double range) {
-        double ownerMax = Objects.requireNonNull(owner.getAttribute(Attribute.MAX_HEALTH)).getValue();
-        Player best   = owner.getHealth() < ownerMax ? owner : null;
-        double bestRatio = best != null ? owner.getHealth() / ownerMax : 1.0;
-
-        for (Object e : mob.getWorld().getNearbyEntities(
-                mob.getLocation(), range, range, range)) {
-            if (!(e instanceof Player)) continue;
-            Player p = (Player) e;
-            if (p.getUniqueId().equals(owner.getUniqueId())) continue;
-            if (koManager.isKO(p)) continue;
-            double max   = Objects.requireNonNull(p.getAttribute(Attribute.MAX_HEALTH)).getValue();
-            double ratio = p.getHealth() / max;
-            if (ratio < bestRatio) {
-                bestRatio = ratio;
-                best      = p;
-            }
-        }
-        return best;
+    private boolean isAlly(Player owner, Player other) {
+        var team = owner.getScoreboard().getEntryTeam(owner.getName());
+        return team == null || team.hasEntry(other.getName());
     }
 
-    /**
-     * Returns true if at least one player within {@code range} blocks (owner
-     * included) has HP below max — meaning the heal aura should be visible.
-     */
-    private boolean anyoneNeedsHeal(Mob mob, Player owner, double range) {
-        double ownerMax = Objects.requireNonNull(owner.getAttribute(Attribute.MAX_HEALTH)).getValue();
-        if (owner.getHealth() < ownerMax) return true;
-
-        return mob.getWorld()
-                .getNearbyEntities(mob.getLocation(), range, range, range)
-                .stream()
-                .filter(e -> e instanceof Player)
-                .map(e -> (Player) e)
-                .filter(p -> !koManager.isKO(p))
-                .anyMatch(p -> {
-                    double max = Objects.requireNonNull(
-                            p.getAttribute(Attribute.MAX_HEALTH)).getValue();
-                    return p.getHealth() < max;
-                });
+    private void heal(LivingEntity entity, double amount) {
+        if (amount <= 0 || entity.isDead() || entity.getHealth() >= entity.getMaxHealth()) return;
+        entity.setHealth(Math.min(entity.getMaxHealth(), entity.getHealth() + amount));
+        entity.getWorld().spawnParticle(Particle.HEART, entity.getLocation().add(0, 1.5, 0), 3, 0.3, 0.2, 0.3);
     }
 
-    /**
-     * Spawns a full rotating circle of HEART + HAPPY_VILLAGER particles around
-     * the golem over 16 ticks (one particle per tick, completing one full ring).
-     * Called every idle tick while someone needs healing, so the aura is
-     * continuous and always visible during active healing sessions.
-     */
     private void spawnHealAura(Mob mob, int radius) {
         new BukkitRunnable() {
             int step      = 0;
@@ -289,12 +170,7 @@ public class HealerBehavior implements NPCBehavior {
 
     @Override
     public void onSpawn(ReanimatorNPC npc, IronGolem golem) {
-        double maxHp = cfg("healer.max_hp", 120.0);
-        var attr = golem.getAttribute(Attribute.MAX_HEALTH);
-        if (attr != null) {
-            attr.setBaseValue(maxHp);
-            golem.setHealth(maxHp);
-        }
+        // Health is initialized for every NPC before NPCSummonedEvent.
     }
 
     @Override
@@ -333,7 +209,9 @@ public class HealerBehavior implements NPCBehavior {
     }
 
     private double cfg(String key, double def) {
-        return ReanimateMC.getInstance().getConfig().getDouble("npc_summon." + key, def);
+        double value = ReanimateMC.getInstance().getConfig().getDouble("npc_summon." + key, def);
+        double max = key.endsWith("_interval") ? Integer.MAX_VALUE : key.endsWith("_amount") ? 1024 : 128;
+        return GameplayRules.bounded(value, 0, max);
     }
 
     private boolean cfgBool(String key, boolean def) {

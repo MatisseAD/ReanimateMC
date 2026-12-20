@@ -2,12 +2,28 @@ package fr.jachou.reanimatemc.data;
 
 
 import org.bukkit.entity.ArmorStand;
+import org.bukkit.potion.PotionEffectType;
+import java.util.Map;
+import java.util.HashMap;
 
 public class KOData {
     private boolean isKo;
-    private int taskId;
+    private boolean originallyGlowing;
+    private boolean originallySwimming;
+    private boolean distressForced;
+    private final Map<PotionEffectType, Integer> appliedEffects = new HashMap<>();
+
+    public boolean wasGlowing() { return originallyGlowing; }
+    public void setOriginallyGlowing(boolean value) { originallyGlowing = value; }
+    public boolean wasSwimming() { return originallySwimming; }
+    public void setOriginallySwimming(boolean value) { originallySwimming = value; }
+    public boolean isDistressForced() { return distressForced; }
+    public void setDistressForced(boolean value) { distressForced = value; }
+    public Map<PotionEffectType, Integer> getAppliedEffects() { return appliedEffects; }
+
+    private int taskId = -1;
     private boolean crawling;
-    private int barTaskId;
+    private int barTaskId = -1;
     private int suicideTaskId      = -1;
     private int effectEnforcerId   = -1;
     private long lastDistressTime  = 0L;

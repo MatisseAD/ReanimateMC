@@ -11,6 +11,7 @@ import org.bukkit.entity.Entity;
 
 import fr.jachou.reanimatemc.ReanimateMC;
 import java.util.UUID;
+import fr.jachou.reanimatemc.utils.GameplayRules;
 
 /**
  * Represents a summoned NPC/Golem reanimator.
@@ -93,7 +94,7 @@ public class ReanimatorNPC {
         this.type        = type;
         this.summonTime  = System.currentTimeMillis();
         this.expiresAt   = lifetimeSeconds > 0
-                ? this.summonTime + lifetimeSeconds * 1000L
+                ? this.summonTime + Math.min(lifetimeSeconds, (Long.MAX_VALUE - this.summonTime) / 1000) * 1000L
                 : -1L;
     }
 
@@ -137,20 +138,16 @@ public class ReanimatorNPC {
     /** Remaining seconds until expiry, or {@link Long#MAX_VALUE} if no expiry set. */
     public long getRemainingSeconds() {
         if (expiresAt <= 0) return Long.MAX_VALUE;
-        long rem = (expiresAt - System.currentTimeMillis()) / 1000L;
-        return Math.max(0, rem);
+        return GameplayRules.remainingSeconds(expiresAt, System.currentTimeMillis());
     }
 
-    /** Adds {@code seconds} to the expiry time. Creates an expiry if none was set. */
+    public void restoreDeadline(long deadline) {
+        expiresAt = deadline > 0 ? deadline : -1;
+    }
+
     public void extendTime(long seconds) {
-        if (expiresAt <= 0) {
-            expiresAt = System.currentTimeMillis() + seconds * 1000L;
-        } else {
-            expiresAt += seconds * 1000L;
-        }
+        if (GameplayRules.canExtend(expiresAt, seconds)) expiresAt += seconds * 1000L;
     }
-
-    // ── Entity validity ───────────────────────────────────────────────────────
 
     public boolean isValid() {
         return entity != null && entity.isValid();

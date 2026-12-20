@@ -14,16 +14,13 @@ This guide provides detailed instructions for setting up and configuring Reanima
 ## Prerequisites
 
 ### Server Requirements
-- **Minecraft Version**: 1.20.1 or higher
-- **Server Software**: Spigot, Paper, Bukkit, or compatible fork
-- **Java Version**: 16 or higher
-- **RAM**: Minimum 2GB available (more for larger servers)
-- **Plugins**: No conflicting death/respawn plugins
 
-### Recommended Plugins
-- **Permission Manager**: LuckPerms, GroupManager, or similar
-- **WorldGuard**: For region-specific KO rules (optional)
-- **EssentialsX**: For enhanced server management (optional)
+- Paper 1.21.4 with Java 21. Check newer Paper builds on a staging server.
+- Optional Vault and an economy provider for paid summons or extensions.
+- Optional PlaceholderAPI and a permission manager like LuckPerms.
+
+Back up the plugin directory before upgrading. Keep the existing data files.
+See the [audit and release checklist](AUDIT.md) for gameplay and permission changes.
 
 ## Installation Process
 
@@ -40,12 +37,10 @@ This guide provides detailed instructions for setting up and configuring Reanima
 
 ### Step 3: Verify Installation
 ```
-[INFO] [ReanimateMC] ReanimateMC has been enabled!
-[INFO] [ReanimateMC] Language loaded: en
-[INFO] [ReanimateMC] Statistics manager initialized
+ReanimateMC running on version 1.2.14!
 ```
 
-If you see these messages, the plugin has loaded successfully.
+Check the version with `/rmc version` and review the console for errors.
 
 ## Initial Configuration
 
@@ -53,7 +48,7 @@ If you see these messages, the plugin has loaded successfully.
 When ReanimateMC starts for the first time:
 
 1. **Configuration files** are created in `plugins/ReanimateMC/`
-2. **Language files** are extracted to `plugins/ReanimateMC/lang/`
+2. **The active language file** is extracted to `plugins/ReanimateMC/lang/`
 3. **Operators receive setup reminder** when they join
 
 ### Quick Configuration via GUI
@@ -208,7 +203,7 @@ permissions:
   - reanimatemc.crawl
   - reanimatemc.knockout
   - reanimatemc.loot
-  - reanimatemc.removeGlowingEffect
+  - reanimatemc.removeglow
 ```
 
 #### Administrators
@@ -255,7 +250,7 @@ permissions:
 
 # Test player commands
 /reanimatemc crawl
-/reanimatemc status
+/reanimatemc status PlayerName
 ```
 
 ### Permission Testing
@@ -269,7 +264,7 @@ permissions:
 ### Plugin Not Loading
 **Symptoms:** No ReanimateMC messages in console
 **Solutions:**
-- Check Java version (must be 16+)
+- Use Java 21 with Paper 1.21.4
 - Verify server software compatibility
 - Check for conflicting plugins
 - Review console for error messages
@@ -293,7 +288,7 @@ permissions:
 ### GUI Not Opening
 **Symptoms:** `/reanimatemc config` shows error
 **Solutions:**
-- Verify `reanimatemc.admin` permission
+- Verify `reanimatemc.config` permission
 - Check console for GUI loading errors
 - Try `/reanimatemc reload` first
 - Ensure using compatible client version
@@ -310,39 +305,36 @@ permissions:
 **Symptoms:** Server lag when plugin active
 **Solutions:**
 - Disable particles: `use_particles: false`
-- Reduce heartbeat frequency
+- Disable the K.O. sound with `knockout.heartbeat_sound` if needed
 - Check for excessive KO'd players
 - Monitor server resources
 
 ## Advanced Configuration
 
-### Custom Items for Revival
+### Required items
+
+Manual rescues use one material from `reanimation.required_item`. Self-revival
+can require several materials. The quantities of duplicate materials add up.
+
 ```yaml
 reanimation:
   require_special_item: true
-  required_item: ENCHANTED_GOLDEN_APPLE  # More expensive
-  # or
-  required_item: DIAMOND                 # Alternative item
+  required_item: ENCHANTED_GOLDEN_APPLE
+
+self_revive:
+  require_items: true
+  required_items:
+    - material: GOLDEN_APPLE
+      amount: 2
+    - material: DIAMOND
+      amount: 1
 ```
 
-### Multiple Revival Items
-The plugin supports only one item at a time, but you can:
-1. Use plugins like ItemsAdder for custom items
-2. Create different server areas with different configs
-3. Use WorldGuard regions with different settings
+### NPC costs
 
-### Integration with Other Plugins
-```yaml
-# Example integration settings
-worldguard:
-  respect_regions: true
-  
-essentials:
-  prevent_teleport_when_ko: true
-  
-mcmmo:
-  gain_xp_on_revive: true
-```
+Set `npc_summon.extend_cost_per_minute` to zero to allow free extensions.
+For paid summons and extensions, check Vault and its economy provider with
+`/rmc info`. Verify prices using an account without cost overrides.
 
 ## Maintenance
 
@@ -385,7 +377,7 @@ If you encounter issues not covered in this guide:
 ## Next Steps
 
 After successful setup:
-- Read [GAMEPLAY.md](GAMEPLAY.md) for detailed gameplay mechanics
+- Read [the gameplay guide](../README.md#ko-system) for detailed gameplay mechanics
 - Review [API.md](API.md) if you're a developer
 - Check [EXAMPLES.md](EXAMPLES.md) for configuration examples
 - Join the community for tips and support

@@ -2,7 +2,8 @@ package fr.jachou.reanimatemc.listeners;
 
 import fr.jachou.reanimatemc.ReanimateMC;
 import fr.jachou.reanimatemc.managers.KOManager;
-import org.bukkit.Bukkit;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -25,11 +26,18 @@ public class PlayerConnectionListener implements Listener {
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
-        long remaining = koManager.pullOfflineKO(player.getUniqueId());
-        if (remaining > 0) {
-            Bukkit.getScheduler().runTaskLater(ReanimateMC.getInstance(), () -> koManager.setKO(player, (int) remaining), 1L);
-        } else if (remaining == 0) {
-            player.setHealth(0);
-        }
+        koManager.resumeKO(player);
+        ReanimateMC.getInstance().getNpcSummonManager().restore(player);
+    }
+
+    @EventHandler
+    public void onRespawn(org.bukkit.event.player.PlayerRespawnEvent event) {
+        var plugin = ReanimateMC.getInstance();
+        plugin.getServer().getScheduler().runTask(plugin, () -> plugin.getNpcSummonManager().restore(event.getPlayer()));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDeath(PlayerDeathEvent event) {
+        koManager.clearKO(event.getEntity());
     }
 }

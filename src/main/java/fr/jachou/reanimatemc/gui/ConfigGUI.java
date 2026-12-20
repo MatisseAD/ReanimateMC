@@ -4,7 +4,9 @@ import fr.jachou.reanimatemc.ReanimateMC;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Material;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -19,10 +21,15 @@ import java.util.*;
 
 public class ConfigGUI implements Listener {
     private final ReanimateMC plugin;
-    private final FileConfiguration cfg;
+    private static final class ConfigMenu implements InventoryHolder {
+        private final Inventory inventory = Bukkit.createInventory(this, 54,
+                ChatColor.translateAlternateColorCodes('&', ReanimateMC.lang.get("gui_title")));
+
+        @Override public Inventory getInventory() { return inventory; }
+    }
 
     // Map pour stocker les joueurs en mode édition
-    private final Map<Player, String> editingPlayers = new HashMap<>();
+    private final Map<UUID, String> editingPlayers = new HashMap<>();
 
     // Organiser les options par catégories
     private final static Map<String, GuiOption> REANIMATION_OPTIONS = new LinkedHashMap<>();
@@ -94,7 +101,7 @@ public class ConfigGUI implements Listener {
         GAMEPLAY_OPTIONS.put("knockout.crawl_nausea_level",
                 new GuiOption("option_crawl_nausea_level", 32, OptionType.INTEGER));
 
-        // NPC options (slots 33-36)
+        // NPC options (slots 33-35, 40)
         GAMEPLAY_OPTIONS.put("npc_summon.enabled",
                 new GuiOption("option_npc_enabled", 33, OptionType.BOOLEAN));
         GAMEPLAY_OPTIONS.put("npc_summon.invulnerable",
@@ -102,7 +109,7 @@ public class ConfigGUI implements Listener {
         GAMEPLAY_OPTIONS.put("npc_summon.protector.damage_transfer_ratio",
                 new GuiOption("option_npc_damage_transfer", 35, OptionType.DOUBLE));
         GAMEPLAY_OPTIONS.put("npc_summon.protector.revive_if_no_healer",
-                new GuiOption("option_npc_protector_revive", 36, OptionType.BOOLEAN));
+                new GuiOption("option_npc_protector_revive", 40, OptionType.BOOLEAN));
 
         // Interface (Ligne 4: slots 28-29)
         INTERFACE_OPTIONS.put("tablist.enabled",
@@ -124,15 +131,15 @@ public class ConfigGUI implements Listener {
     private static final int CATEGORY_INTERFACE_SLOT = 27;
     private static final int CATEGORY_EFFECTS_SLOT = 36;
 
-    private static final int STATS_SLOT = 4;
-    private static final int INFO_SLOT = 22;
-    private static final int LANG_SLOT = 31;
-    private static final int RELOAD_SLOT = 32;
+    private static final int STATS_SLOT = 45;
+    private static final int INFO_SLOT = 46;
+    private static final int LANG_SLOT = 47;
+    private static final int RELOAD_SLOT = 48;
     private static final int SAVE_SLOT = 49;
     private static final int RESET_SLOT = 50;
     private static final int CLOSE_SLOT = 53;
 
-    private static final List<String> LANGS = Arrays.asList("en", "fr", "es", "de", "pt", "it");
+    private static final List<String> LANGS = Arrays.asList("en", "fr", "es", "de", "pt", "it", "kr", "ru", "zh");
 
     private enum OptionType {
         BOOLEAN, INTEGER, DOUBLE, MATERIAL
@@ -152,15 +159,12 @@ public class ConfigGUI implements Listener {
 
     public ConfigGUI(ReanimateMC plugin) {
         this.plugin = plugin;
-        this.cfg = plugin.getConfig();
     }
 
     public void openGUI(Player player) {
-        // Interface 6x9 pour plus d'espace
-        Inventory inv = Bukkit.createInventory(null, 9 * 6,
-                ChatColor.translateAlternateColorCodes('&',
-                        ReanimateMC.lang.get("gui_title"))
-        );
+        if (!player.isOnline() || !canEdit(player)) return;
+        editingPlayers.remove(player.getUniqueId());
+        Inventory inv = new ConfigMenu().getInventory();
 
         // Remplir les bordures avec des panneaux de verre
         fillBorders(inv);
@@ -263,7 +267,7 @@ public class ConfigGUI implements Listener {
 
         switch (opt.type) {
             case BOOLEAN:
-                boolean enabled = cfg.getBoolean(path, false);
+                boolean enabled = plugin.getConfig().getBoolean(path, false);
                 Material mat = enabled ? Material.LIME_TERRACOTTA : Material.RED_TERRACOTTA;
                 item = new ItemStack(mat);
                 meta = item.getItemMeta();
@@ -276,7 +280,7 @@ public class ConfigGUI implements Listener {
                 break;
 
             case INTEGER:
-                int value = cfg.getInt(path, 0);
+                int value = plugin.getConfig().getInt(path, 0);
                 item = new ItemStack(Material.REPEATER);
                 meta = item.getItemMeta();
                 meta.setDisplayName(ChatColor.YELLOW + name);
@@ -287,7 +291,7 @@ public class ConfigGUI implements Listener {
                 break;
 
             case DOUBLE:
-                double dval = cfg.getDouble(path, 0.0);
+                double dval = plugin.getConfig().getDouble(path, 0.0);
                 item = new ItemStack(Material.COMPARATOR);
                 meta = item.getItemMeta();
                 meta.setDisplayName(ChatColor.YELLOW + name);
@@ -298,13 +302,14 @@ public class ConfigGUI implements Listener {
                 break;
 
             case MATERIAL:
-                String materialName = cfg.getString(path, "STONE");
+                String materialName = plugin.getConfig().getString(path, "STONE");
                 Material material;
                 try {
-                    material = Material.valueOf(materialName.toUpperCase());
+                    material = Material.valueOf(materialName.toUpperCase(Locale.ROOT));
                 } catch (IllegalArgumentException e) {
                     material = Material.STONE;
                 }
+                if (material.isAir() || !material.isItem()) material = Material.BARRIER;
                 item = new ItemStack(material);
                 meta = item.getItemMeta();
                 meta.setDisplayName(ChatColor.YELLOW + name);
@@ -412,20 +417,54 @@ public class ConfigGUI implements Listener {
         inv.setItem(CLOSE_SLOT, close);
     }
 
+    public void closeAll() {
+        editingPlayers.clear();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            Inventory inv = player.getOpenInventory().getTopInventory();
+            if (inv != null && inv.getHolder() instanceof ConfigMenu) player.closeInventory();
+        }
+    }
+
+    private boolean canEdit(Player player) {
+        return player.isOp() || player.hasPermission("reanimatemc.config");
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        editingPlayers.remove(event.getPlayer().getUniqueId());
+    }
+
+    @EventHandler
+    public void onDrag(InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof ConfigMenu) event.setCancelled(true);
+    }
+
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
-        if (!(event.getWhoClicked() instanceof Player)) return;
-        Player player = (Player) event.getWhoClicked();
-        Inventory inv = event.getClickedInventory();
-        if (inv == null) return;
-
-        String title = ChatColor.translateAlternateColorCodes('&', ReanimateMC.lang.get("gui_title"));
-        if (!event.getView().getTitle().equals(title)) return;
-
+        Inventory inv = event.getView().getTopInventory();
+        if (!(inv.getHolder() instanceof ConfigMenu)) return;
         event.setCancelled(true);
-        int slot = event.getSlot();
+        int slot = event.getRawSlot();
+        if (!(event.getWhoClicked() instanceof Player player) || !canEdit(player)
+                || slot < 0 || slot >= inv.getSize()) return;
+        boolean shift = event.isShiftClick();
+        // Bukkit forbids opening or closing views during InventoryClickEvent.
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (player.isOnline() && canEdit(player) && inv.equals(player.getOpenInventory().getTopInventory())) {
+                handleClick(player, inv, slot, shift);
+            }
+        });
+    }
 
+    private void handleClick(Player player, Inventory inv, int slot, boolean shift) {
         // Gestion des clics spéciaux
+        if (slot == STATS_SLOT) {
+            var stats = plugin.getStatsManager();
+            player.sendMessage(ReanimateMC.lang.get("stats_ko", "value", String.valueOf(stats.getKnockoutCount())));
+            player.sendMessage(ReanimateMC.lang.get("stats_revive", "value", String.valueOf(stats.getReviveCount())));
+            return;
+        }
+
         if (slot == CLOSE_SLOT) {
             player.closeInventory();
             return;
@@ -438,14 +477,21 @@ public class ConfigGUI implements Listener {
         }
 
         if (slot == RELOAD_SLOT) {
-            plugin.reloadConfig();
+            if (!player.isOp() && !player.hasPermission("reanimatemc.admin")) {
+                player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission"));
+                return;
+            }
+            if (!plugin.reloadSettings()) {
+                player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("config_invalid"));
+                return;
+            }
             player.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("config_reloaded"));
             openGUI(player);
             return;
         }
 
         if (slot == RESET_SLOT) {
-            if (event.isShiftClick()) {
+            if (shift) {
                 resetAllOptions();
                 player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("config_reset"));
                 openGUI(player);
@@ -456,21 +502,22 @@ public class ConfigGUI implements Listener {
         }
 
         if (slot == LANG_SLOT) {
-            handleLanguageChange(inv, player);
+            handleLanguageChange(player);
             return;
         }
 
         // Gestion des options configurables
-        handleOptionClick(inv, player, slot, event.isShiftClick());
+        handleOptionClick(inv, player, slot, shift);
     }
 
     @EventHandler
     public void onPlayerChat(PlayerChatEvent event) {
         Player player = event.getPlayer();
-        if (!editingPlayers.containsKey(player)) return;
+        if (!editingPlayers.containsKey(player.getUniqueId())) return;
 
         event.setCancelled(true);
-        String configPath = editingPlayers.remove(player);
+        String configPath = editingPlayers.remove(player.getUniqueId());
+        if (!canEdit(player)) return;
         String input = event.getMessage();
 
         // Annuler l'édition
@@ -492,10 +539,10 @@ public class ConfigGUI implements Listener {
             case INTEGER:
                 try {
                     int value = Integer.parseInt(input);
-                    if (value < 0) {
-                        player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("invalid_number_negative"));
+                    if (!validInteger(configPath, value)) {
+                        player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("invalid_number"));
                     } else {
-                        cfg.set(configPath, value);
+                        plugin.getConfig().set(configPath, value);
                         player.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("value_updated",
                                 "option", ReanimateMC.lang.get(option.langKey),
                                 "value", String.valueOf(value)));
@@ -508,8 +555,9 @@ public class ConfigGUI implements Listener {
 
             case MATERIAL:
                 try {
-                    Material material = Material.valueOf(input.toUpperCase());
-                    cfg.set(configPath, material.name());
+                    Material material = Material.valueOf(input.toUpperCase(Locale.ROOT));
+                    if (material.isAir() || !material.isItem()) throw new IllegalArgumentException();
+                    plugin.getConfig().set(configPath, material.name());
                     player.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("material_updated",
                             "option", ReanimateMC.lang.get(option.langKey),
                             "material", material.name()));
@@ -520,63 +568,34 @@ public class ConfigGUI implements Listener {
                 break;
         }
 
+        if (success) plugin.saveConfig();
         openGUI(player);
     }
 
+    private static final List<Map<String, GuiOption>> GROUPS = List.of(
+            REANIMATION_OPTIONS, KNOCKOUT_OPTIONS, GAMEPLAY_OPTIONS, INTERFACE_OPTIONS, EFFECTS_OPTIONS);
+
     private GuiOption findOptionByPath(String path) {
-        for (GuiOption opt : REANIMATION_OPTIONS.values()) {
-            if (REANIMATION_OPTIONS.entrySet().stream()
-                    .anyMatch(e -> e.getKey().equals(path) && e.getValue() == opt)) {
-                return opt;
-            }
-        }
-        for (GuiOption opt : KNOCKOUT_OPTIONS.values()) {
-            if (KNOCKOUT_OPTIONS.entrySet().stream()
-                    .anyMatch(e -> e.getKey().equals(path) && e.getValue() == opt)) {
-                return opt;
-            }
-        }
-        for (GuiOption opt : GAMEPLAY_OPTIONS.values()) {
-            if (GAMEPLAY_OPTIONS.entrySet().stream()
-                    .anyMatch(e -> e.getKey().equals(path) && e.getValue() == opt)) {
-                return opt;
-            }
-        }
-        for (GuiOption opt : INTERFACE_OPTIONS.values()) {
-            if (INTERFACE_OPTIONS.entrySet().stream()
-                    .anyMatch(e -> e.getKey().equals(path) && e.getValue() == opt)) {
-                return opt;
-            }
-        }
-        for (GuiOption opt : EFFECTS_OPTIONS.values()) {
-            if (EFFECTS_OPTIONS.entrySet().stream()
-                    .anyMatch(e -> e.getKey().equals(path) && e.getValue() == opt)) {
-                return opt;
-            }
-        }
+        for (var group : GROUPS) if (group.containsKey(path)) return group.get(path);
         return null;
     }
 
-    private void handleLanguageChange(Inventory inv, Player player) {
-        String current = cfg.getString("language", "en").toLowerCase();
+    private boolean validInteger(String path, int value) {
+        if (path.endsWith("_level")) return value >= 0 && value <= 255;
+        if (path.endsWith("_ticks") || path.endsWith("_seconds") || path.endsWith("health_restored")) return value > 0;
+        return value >= 0 && value <= Integer.MAX_VALUE / 20;
+    }
+
+    private void handleLanguageChange(Player player) {
+        String current = plugin.getConfig().getString("language", "en").toLowerCase(Locale.ROOT);
         int idx = LANGS.indexOf(current);
         if (idx == -1) idx = 0;
         String next = LANGS.get((idx + 1) % LANGS.size());
-        cfg.set("language", next);
+        plugin.getConfig().set("language", next);
         plugin.saveConfig();
         ReanimateMC.lang.loadLanguage();
 
-        ItemStack langItem = new ItemStack(Material.WRITABLE_BOOK);
-        ItemMeta lMeta = langItem.getItemMeta();
-        lMeta.setDisplayName(ChatColor.YELLOW + ReanimateMC.lang.get("change_language"));
-        lMeta.setLore(Arrays.asList(
-                ChatColor.WHITE + ReanimateMC.lang.get("current_lang", "lang", next),
-                "",
-                ChatColor.GRAY + ReanimateMC.lang.get("click_change_lang")
-        ));
-        langItem.setItemMeta(lMeta);
-        inv.setItem(LANG_SLOT, langItem);
-
+        openGUI(player);
         player.sendMessage(ChatColor.GRAY + ReanimateMC.lang.get("language_changed", "lang", next));
     }
 
@@ -584,47 +603,11 @@ public class ConfigGUI implements Listener {
         String configPath = null;
         GuiOption option = null;
 
-        // Chercher dans toutes les catégories
-        for (Map.Entry<String, GuiOption> entry : REANIMATION_OPTIONS.entrySet()) {
-            if (entry.getValue().slot == slot) {
-                configPath = entry.getKey();
-                option = entry.getValue();
-                break;
-            }
-        }
-        if (configPath == null) {
-            for (Map.Entry<String, GuiOption> entry : KNOCKOUT_OPTIONS.entrySet()) {
+        for (var group : GROUPS) {
+            for (var entry : group.entrySet()) {
                 if (entry.getValue().slot == slot) {
                     configPath = entry.getKey();
                     option = entry.getValue();
-                    break;
-                }
-            }
-        }
-        if (configPath == null) {
-            for (Map.Entry<String, GuiOption> entry : GAMEPLAY_OPTIONS.entrySet()) {
-                if (entry.getValue().slot == slot) {
-                    configPath = entry.getKey();
-                    option = entry.getValue();
-                    break;
-                }
-            }
-        }
-        if (configPath == null) {
-            for (Map.Entry<String, GuiOption> entry : INTERFACE_OPTIONS.entrySet()) {
-                if (entry.getValue().slot == slot) {
-                    configPath = entry.getKey();
-                    option = entry.getValue();
-                    break;
-                }
-            }
-        }
-        if (configPath == null) {
-            for (Map.Entry<String, GuiOption> entry : EFFECTS_OPTIONS.entrySet()) {
-                if (entry.getValue().slot == slot) {
-                    configPath = entry.getKey();
-                    option = entry.getValue();
-                    break;
                 }
             }
         }
@@ -644,18 +627,18 @@ public class ConfigGUI implements Listener {
                 break;
             case DOUBLE:
                 if (shiftClick) {
-                    double curD = cfg.getDouble(configPath, 0.0);
+                    double curD = plugin.getConfig().getDouble(configPath, 0.0);
                     double newD = Math.min(1.0, Math.round((curD + 0.05) * 100.0) / 100.0);
-                    cfg.set(configPath, newD);
+                    plugin.getConfig().set(configPath, newD);
                     ReanimateMC.getInstance().saveConfig();
                     inv.setItem(option.slot, createOptionItem(configPath, option));
                     String stateD = String.format("%.2f", newD);
                     player.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("message_gui_toggle",
                             "option", ReanimateMC.lang.get(option.langKey), "state", stateD));
                 } else {
-                    double curD = cfg.getDouble(configPath, 0.0);
+                    double curD = plugin.getConfig().getDouble(configPath, 0.0);
                     double newD = Math.max(0.0, Math.round((curD - 0.05) * 100.0) / 100.0);
-                    cfg.set(configPath, newD);
+                    plugin.getConfig().set(configPath, newD);
                     ReanimateMC.getInstance().saveConfig();
                     inv.setItem(option.slot, createOptionItem(configPath, option));
                     String stateD = String.format("%.2f", newD);
@@ -670,9 +653,10 @@ public class ConfigGUI implements Listener {
     }
 
     private void handleBooleanToggle(Inventory inv, Player player, String configPath, GuiOption option) {
-        boolean current = cfg.getBoolean(configPath, false);
+        boolean current = plugin.getConfig().getBoolean(configPath, false);
         boolean next = !current;
-        cfg.set(configPath, next);
+        plugin.getConfig().set(configPath, next);
+        plugin.saveConfig();
 
         // Mettre à jour l'affichage
         ItemStack item = createOptionItem(configPath, option);
@@ -682,15 +666,20 @@ public class ConfigGUI implements Listener {
         String stateMsg = next ? ReanimateMC.lang.get("toggle_on") : ReanimateMC.lang.get("toggle_off");
         String msg = ReanimateMC.lang.get("message_gui_toggle",
                 "option", optionName,
-                "state", ChatColor.stripColor(stateMsg)
+                "state", ChatColor.stripColor(ChatColor.translateAlternateColorCodes('&', stateMsg))
         );
         player.sendMessage(ChatColor.GRAY + msg);
     }
 
     private void handleIntegerIncrement(Inventory inv, Player player, String configPath, GuiOption option) {
-        int current = cfg.getInt(configPath, 0);
+        int current = plugin.getConfig().getInt(configPath, 0);
         int next = current + 1;
-        cfg.set(configPath, next);
+        if (!validInteger(configPath, next)) {
+            player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("invalid_number"));
+            return;
+        }
+        plugin.getConfig().set(configPath, next);
+        plugin.saveConfig();
 
         // Mettre à jour l'affichage
         ItemStack item = createOptionItem(configPath, option);
@@ -702,60 +691,30 @@ public class ConfigGUI implements Listener {
     }
 
     private void handleIntegerEdit(Player player, String configPath, GuiOption option) {
-        editingPlayers.put(player, configPath);
+        editingPlayers.put(player.getUniqueId(), configPath);
         player.closeInventory();
         player.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("enter_new_value",
                 "option", ReanimateMC.lang.get(option.langKey),
-                "current", String.valueOf(cfg.getInt(configPath, 0))));
+                "current", String.valueOf(plugin.getConfig().getInt(configPath, 0))));
         player.sendMessage(ChatColor.GRAY + ReanimateMC.lang.get("type_cancel_to_abort"));
     }
 
     private void handleMaterialEdit(Player player, String configPath, GuiOption option) {
-        editingPlayers.put(player, configPath);
+        editingPlayers.put(player.getUniqueId(), configPath);
         player.closeInventory();
         player.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("enter_new_material",
                 "option", ReanimateMC.lang.get(option.langKey),
-                "current", cfg.getString(configPath, "STONE")));
+                "current", plugin.getConfig().getString(configPath, "STONE")));
         player.sendMessage(ChatColor.GRAY + ReanimateMC.lang.get("type_cancel_to_abort"));
     }
 
     private void resetAllOptions() {
-        // Valeurs par défaut
-        cfg.set("reanimation.require_special_item", true);
-        cfg.set("reanimation.required_item", "GOLDEN_APPLE");
-        cfg.set("reanimation.duration_ticks", 100);
-        cfg.set("reanimation.health_restored", 4);
-        cfg.set("reanimation.cooldown", 60);
-        cfg.set("reanimation.revive_cooldown", 60);
-        cfg.set("execution.enabled", true);
-        cfg.set("execution.hold_duration_ticks", 40);
-        cfg.set("execution.message_broadcast", true);
-
-        cfg.set("knockout.enabled", true);
-        cfg.set("knockout.duration_seconds", 30);
-        cfg.set("knockout.movement_disabled", true);
-        cfg.set("knockout.use_particles", true);
-        cfg.set("knockout.heartbeat_sound", true);
-        cfg.set("knockout.blindness", true);
-        cfg.set("knockout.suicide_hold_seconds", 3);
-        cfg.set("knockout.weakness_level", 1);
-        cfg.set("knockout.fatigue_level", 1);
-
-        cfg.set("prone.enabled", true);
-        cfg.set("prone.allow_crawl", true);
-        cfg.set("prone.crawl_slowness_level", 5);
-        cfg.set("prone.auto_crawl", false);
-        cfg.set("looting.enabled", true);
-        cfg.set("tablist.enabled", true);
-
-        cfg.set("effects_on_revive.nausea", 5);
-        cfg.set("effects_on_revive.slowness", 10);
-        cfg.set("effects_on_revive.resistance", 10);
-
-        cfg.set("knockout.mobs_attack_ko", false);
-        cfg.set("knockout.knockback_disabled", true);
-        cfg.set("knockout.surrender_require_still", true);
-
+        var config = plugin.getConfig();
+        var defaults = config.getDefaults();
+        if (defaults == null) return;
+        for (var group : GROUPS) {
+            for (String key : group.keySet()) config.set(key, defaults.get(key));
+        }
         plugin.saveConfig();
     }
 }

@@ -14,11 +14,13 @@ import org.bukkit.inventory.ItemStack;
 
 public class GolemManager implements Listener {
 
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void onRightClickGolem(PlayerInteractEntityEvent event) {
         Player p = event.getPlayer();
         Entity e = event.getRightClicked();
 
+        if (event.getHand() != org.bukkit.inventory.EquipmentSlot.HAND
+                || ReanimateMC.getInstance().getKoManager().isKO(p)) return;
         if (!p.isSneaking()) {
             return;
         }
@@ -27,15 +29,15 @@ public class GolemManager implements Listener {
             return;
         }
 
-        if (!(e instanceof IronGolem)) {
+        if (!(e instanceof IronGolem) || ReanimateMC.getInstance().getNpcSummonManager().getNPCByEntity(e) != null) {
             return;
         }
 
         String itemName = ReanimateMC.getInstance().getConfig().getString("npc_summon.item_to_summon_golem", "GOLD_INGOT");
         Material requiredMaterial = Material.matchMaterial(itemName);
 
-        if (requiredMaterial == null) {
-            p.sendMessage(ChatColor.RED + "Item for summoning golem is not defined correctly.");
+        if (requiredMaterial == null || requiredMaterial.isAir() || !requiredMaterial.isItem()) {
+            p.sendMessage(ChatColor.RED + ReanimateMC.lang.get("special_item_not_set", "item", itemName));
             return;
         }
 
@@ -56,15 +58,9 @@ public class GolemManager implements Listener {
             return;
         }
 
+        event.setCancelled(true);
+        if (!ReanimateMC.getInstance().getNpcSummonManager().summon(p, type, null)) return;
         e.remove();
-
-        if (ReanimateMC.getInstance().getNpcSummonManager() != null) {
-            ReanimateMC.getInstance().getNpcSummonManager().summon(p, type, null);
-        } else {
-            p.sendMessage(ChatColor.RED + "Summon manager is not initialized.");
-            return;
-        }
-
         int newAmount = inHand.getAmount() - 1;
         if (newAmount <= 0) {
             p.getInventory().setItemInMainHand(null);
@@ -86,7 +82,7 @@ public class GolemManager implements Listener {
         if (player.hasPermission("reanimatemc.summon.use.healer")) {
             return ReanimatorNPC.ReanimatorType.HEALER;
         }
-        if (player.hasPermission("reanimatemc.summon.use.golem")) {
+        if (player.isOp() || player.hasPermission("reanimatemc.summon.use.golem")) {
             return ReanimatorNPC.ReanimatorType.GOLEM;
         }
         return null;

@@ -15,6 +15,7 @@ import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
@@ -49,7 +50,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
 
         // Standalone commands /selfrevive, /sr, /cancelselfrevive, /cancelsr
-        String cmdName = command.getName().toLowerCase();
+        String cmdName = command.getName().toLowerCase(Locale.ROOT);
         if (cmdName.equals("selfrevive") || cmdName.equals("sr")) {
             if (!(sender instanceof Player player)) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("command_player_only")); return true; }
             if (!hasPerm(player, "reanimatemc.selfrevive", false)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission")); return true; }
@@ -70,7 +71,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
             return true;
         }
 
-        switch (args[0].toLowerCase()) {
+        switch (args[0].toLowerCase(Locale.ROOT)) {
 
             // ── Admin ─────────────────────────────────────────────────────────
 
@@ -79,10 +80,10 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission"));
                     return true;
                 }
-                ReanimateMC.getInstance().reloadConfig();
-                ReanimateMC.getInstance().getConfig().options().copyDefaults(true);
-                ReanimateMC.getInstance().saveConfig();
-                ReanimateMC.lang.loadLanguage();
+                if (!ReanimateMC.getInstance().reloadSettings()) {
+                    sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("config_invalid"));
+                    return true;
+                }
                 sender.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("config_reloaded"));
             }
 
@@ -95,10 +96,14 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("command_knockout_usage"));
                     return true;
                 }
-                Player target = Bukkit.getPlayer(args[1]);
+                Player target = Bukkit.getPlayerExact(args[1]);
                 if (target == null) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found")); return true; }
                 if (koManager.isKO(target)) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_already_ko")); return true; }
                 koManager.setKO(target);
+                if (!koManager.isKO(target)) {
+                    sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("knockout_cancelled"));
+                    return true;
+                }
                 sender.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("knockout_set", "player", target.getName()));
             }
 
@@ -138,7 +143,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     return true;
                 }
                 if (args.length < 2) { sender.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("command_remove_glowing_usage")); return true; }
-                Player target = Bukkit.getPlayer(args[1]);
+                Player target = Bukkit.getPlayerExact(args[1]);
                 if (target == null) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found")); return true; }
                 target.setGlowing(false);
                 sender.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("glowing_effect_removed"));
@@ -158,7 +163,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                 if (!(sender instanceof Player player)) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("command_player_only")); return true; }
                 if (!hasPerm(player, "reanimatemc.revive", false)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission")); return true; }
                 if (args.length < 2) { player.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("command_revive_usage")); return true; }
-                Player target = Bukkit.getPlayer(args[1]);
+                Player target = Bukkit.getPlayerExact(args[1]);
                 if (target == null) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found")); return true; }
                 if (!koManager.isKO(target)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_ko")); return true; }
                 npcSummonManager.startCommandRevive(player, target);
@@ -167,7 +172,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
             case "status" -> {
                 if (!hasPerm(sender, "reanimatemc.status", false)) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission")); return true; }
                 if (args.length < 2) { sender.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("command_status_usage")); return true; }
-                Player target = Bukkit.getPlayer(args[1]);
+                Player target = Bukkit.getPlayerExact(args[1]);
                 if (target == null) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found")); return true; }
                 String status = koManager.isKO(target) ? ReanimateMC.lang.get("status_ko") : ReanimateMC.lang.get("status_normal");
                 sender.sendMessage(ChatColor.AQUA + target.getName() + " : " + status);
@@ -199,7 +204,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                 if (!(sender instanceof Player player)) { sender.sendMessage(ChatColor.RED + ReanimateMC.lang.get("command_player_only")); return true; }
                 if (!hasPerm(player, "reanimatemc.crawl", false)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission")); return true; }
                 if (!koManager.isKO(player)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("not_in_ko")); return true; }
-                if (!ReanimateMC.getInstance().getConfig().getBoolean("prone.allow_crawl", false)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("crawl_not_allowed")); return true; }
+                if (!koManager.canCrawl(player)) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("crawl_not_allowed")); return true; }
                 koManager.toggleCrawl(player);
             }
 
@@ -225,11 +230,11 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                 if (args[1].equalsIgnoreCase("team")) {
                     if (args.length < 4) { player.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get("command_summon_team_usage")); return true; }
                     ReanimatorNPC.ReanimatorType teamType;
-                    try { teamType = ReanimatorNPC.ReanimatorType.valueOf(args[2].toUpperCase()); }
+                    try { teamType = ReanimatorNPC.ReanimatorType.valueOf(args[2].toUpperCase(Locale.ROOT)); }
                     catch (IllegalArgumentException e) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_invalid_type", "type", args[2])); return true; }
                     List<Player> team = new ArrayList<>();
                     for (int i = 3; i < args.length; i++) {
-                        Player m = Bukkit.getPlayer(args[i]);
+                        Player m = Bukkit.getPlayerExact(args[i]);
                         if (m == null) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found") + ": " + args[i]); return true; }
                         team.add(m);
                     }
@@ -239,9 +244,9 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
 
                 // /rmc summon <type> [targetPlayer]
                 ReanimatorNPC.ReanimatorType type;
-                try { type = ReanimatorNPC.ReanimatorType.valueOf(args[1].toUpperCase()); }
+                try { type = ReanimatorNPC.ReanimatorType.valueOf(args[1].toUpperCase(Locale.ROOT)); }
                 catch (IllegalArgumentException e) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_invalid_type", "type", args[1])); return true; }
-                Player targetPlayer = args.length >= 3 ? Bukkit.getPlayer(args[2]) : null;
+                Player targetPlayer = args.length >= 3 ? Bukkit.getPlayerExact(args[2]) : null;
                 if (args.length >= 3 && targetPlayer == null) { player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_found")); return true; }
                 npcSummonManager.summon(player, type, targetPlayer);
             }
@@ -254,7 +259,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     npcSummonManager.dismissAll(player);
                 } else {
                     ReanimatorNPC.ReanimatorType tf = null;
-                    try { tf = ReanimatorNPC.ReanimatorType.valueOf(args[1].toUpperCase()); } catch (IllegalArgumentException ignored) {}
+                    try { tf = ReanimatorNPC.ReanimatorType.valueOf(args[1].toUpperCase(Locale.ROOT)); } catch (IllegalArgumentException ignored) {}
                     if (tf != null) {
                         int c = npcSummonManager.dismissByType(player, tf);
                         if (c == 0) player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_none_active"));
@@ -339,7 +344,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
         String mcVersion = Bukkit.getMinecraftVersion();
         boolean vaultOk = ReanimateMC.getInstance().getVault() != null
                 && ReanimateMC.getInstance().getVault().isEnabled();
-        boolean papiOk  = Bukkit.getPluginManager().getPlugin("PlaceholderAPI") != null;
+        boolean papiOk  = Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI");
         boolean npcOk   = ReanimateMC.getInstance().getConfig().getBoolean("npc_summon.enabled", false);
         boolean koOk    = ReanimateMC.getInstance().getConfig().getBoolean("knockout.enabled", true);
         boolean exeOk   = ReanimateMC.getInstance().getConfig().getBoolean("execution.enabled", true);
@@ -377,6 +382,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!command.getName().equalsIgnoreCase("reanimatemc")) return List.of();
         if (args.length == 1) {
             return filter(List.of("reload", "revive", "selfrevive", "sr", "cancelselfrevive",
                     "cancelsr", "knockout", "status", "crawl", "distress",
@@ -384,9 +390,9 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     "version", "info", "kolist", "removeGlowingEffect"), args[0]);
         }
         if (args.length == 2) {
-            return switch (args[0].toLowerCase()) {
+            return switch (args[0].toLowerCase(Locale.ROOT)) {
                 case "revive", "knockout", "status", "removeglowingeffect",
-                        "removeglowingreffect", "removeglow" -> onlinePlayers(args[1]);
+                        "removeglowingreffect", "removeglow" -> onlinePlayers(sender, args[1]);
                 case "summon" -> filter(typeNames("team"), args[1]);
                 case "dismiss" -> filter(typeNames("all"), args[1]);
                 default -> List.of();
@@ -399,27 +405,28 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
                     return filter(typeNames(), args[2]);
                 }
                 // /rmc summon <type> [player]
-                return onlinePlayers(args[2]);
+                return onlinePlayers(sender, args[2]);
             }
         }
         // /rmc summon team <type> <p1> <p2>... — keep suggesting players
         if (args.length >= 4 && args[0].equalsIgnoreCase("summon") && args[1].equalsIgnoreCase("team")) {
-            return onlinePlayers(args[args.length - 1]);
+            return onlinePlayers(sender, args[args.length - 1]);
         }
         return List.of();
     }
 
-    private List<String> onlinePlayers(String prefix) {
+    private List<String> onlinePlayers(CommandSender sender, String prefix) {
         return Bukkit.getOnlinePlayers().stream()
+                .filter(p -> !(sender instanceof Player viewer) || viewer.canSee(p))
                 .map(Player::getName)
-                .filter(n -> n.toLowerCase().startsWith(prefix.toLowerCase()))
+                .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT)))
                 .collect(Collectors.toList());
     }
 
     private List<String> typeNames(String... extra) {
         List<String> list = new ArrayList<>();
         for (ReanimatorNPC.ReanimatorType t : ReanimatorNPC.ReanimatorType.values()) {
-            list.add(t.name().toLowerCase());
+            list.add(t.name().toLowerCase(Locale.ROOT));
         }
         for (String e : extra) list.add(e);
         return list;
@@ -427,7 +434,7 @@ public class ReanimateMCCommand implements CommandExecutor, TabCompleter {
 
     private List<String> filter(List<String> source, String prefix) {
         return source.stream()
-                .filter(s -> s.toLowerCase().startsWith(prefix.toLowerCase()))
+                .filter(s -> s.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT)))
                 .collect(Collectors.toList());
     }
 }

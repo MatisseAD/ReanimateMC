@@ -14,6 +14,9 @@ on:
   pull_request:
     branches: [ "master" ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
 
@@ -28,7 +31,10 @@ jobs:
         distribution: 'temurin'
         cache: maven
     - name: Build with Maven
-      run: mvn -B package --file pom.xml
-    - name: Download a Build Artifact
-      uses: actions/download-artifact@v4.3.0
-
+      run: mvn -B -ntp verify --file pom.xml
+    - name: Upload verified plugin
+      uses: actions/upload-artifact@v4
+      with:
+        name: ReanimateMC
+        path: target/ReanimateMC-*.jar
+        if-no-files-found: error

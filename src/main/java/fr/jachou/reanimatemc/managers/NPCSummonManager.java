@@ -8,6 +8,8 @@ LICENSE END
 package fr.jachou.reanimatemc.managers;
 
 import fr.jachou.reanimatemc.ReanimateMC;
+import fr.jachou.reanimatemc.utils.GameplayRules;
+import org.bukkit.inventory.ItemStack;
 import fr.jachou.reanimatemc.api.NPCDismissedEvent;
 import fr.jachou.reanimatemc.api.NPCSummonedEvent;
 import fr.jachou.reanimatemc.behavior.GolemBehavior;
@@ -15,6 +17,7 @@ import fr.jachou.reanimatemc.behavior.HealerBehavior;
 import fr.jachou.reanimatemc.behavior.NPCBehavior;
 import fr.jachou.reanimatemc.behavior.ProtectorBehavior;
 import fr.jachou.reanimatemc.data.ReanimatorNPC;
+import fr.jachou.reanimatemc.data.SavedNPC;
 import fr.jachou.reanimatemc.data.ReanimatorNPC.ReanimatorType;
 import fr.jachou.reanimatemc.hooks.VaultHook;
 import org.bukkit.*;
@@ -33,7 +36,7 @@ import java.util.stream.Collectors;
  * This class handles orchestration only: scheduling, routing, cooldowns, persistence,
  * stuck detection, damage intercept, and the public API consumed by commands and listeners.
  */
-public class NPCSummonManager {
+public final class NPCSummonManager {
 
     private static final double DEFAULT_FOLLOW_START = 10.0;
     private static final double DEFAULT_FOLLOW_STOP  = 3.0;
@@ -52,6 +55,7 @@ public class NPCSummonManager {
     private final Map<UUID, ReanimatorNPC>             entityIndex         = new HashMap<>();
     /** Per-type strategy implementations. */
     private final Map<ReanimatorType, NPCBehavior>     behaviors           = new EnumMap<>(ReanimatorType.class);
+    private final Map<UUID, Long> offlineSince = new HashMap<>();
     /** NPC id → target being actively revived (progress in flight). */
     private final Map<UUID, UUID>    reviveInProgress = new HashMap<>();
     /** NPC id → BukkitTask id for the running revive progress runnable. */
@@ -70,7 +74,7 @@ public class NPCSummonManager {
         startBehaviorTask();
         startNameplateTask();
         startInterceptResetTask();
-        restoreFromDisk();
+        Bukkit.getScheduler().runTask(plugin, () -> Bukkit.getOnlinePlayers().forEach(this::restore));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -78,6 +82,11 @@ public class NPCSummonManager {
     // ═══════════════════════════════════════════════════════════════════════════
 
     public boolean summon(Player summoner, ReanimatorType type, Player targetPlayer) {
+        return summonOne(summoner, type, targetPlayer == null ? summoner : targetPlayer, true);
+    }
+
+    private boolean summonOne(Player summoner, ReanimatorType type, Player owner, boolean checkCooldown) {
+        if (!owner.isOnline() || owner.isDead() || !summoner.isOnline()) return false;
         if (!plugin.getConfig().getBoolean("npc_summon.enabled", false)) {
             summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_summon_disabled"));
             return false;
@@ -86,7 +95,7 @@ public class NPCSummonManager {
             summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission"));
             return false;
         }
-        if (!summoner.hasPermission("reanimatemc.summon.use." + type.name().toLowerCase()) && !summoner.isOp()) {
+        if (!summoner.hasPermission("reanimatemc.summon.use." + type.name().toLowerCase(Locale.ROOT)) && !summoner.isOp()) {
             summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_no_type_permission",
                     "type", type.getDisplayName()));
             return false;
@@ -94,12 +103,12 @@ public class NPCSummonManager {
 
         boolean bypass = summoner.hasPermission("reanimatemc.summon.overridecost") || summoner.isOp();
 
-        if (!bypass) {
+        if (!bypass && checkCooldown) {
             Long cooldownEnd = typeCooldowns
                     .getOrDefault(summoner.getUniqueId(), Collections.emptyMap())
                     .get(type);
             if (cooldownEnd != null && System.currentTimeMillis() < cooldownEnd) {
-                long rem = (cooldownEnd - System.currentTimeMillis()) / 1000L;
+                long rem = GameplayRules.remainingSeconds(cooldownEnd, System.currentTimeMillis());
                 summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_summon_cooldown",
                         "time", String.valueOf(rem)));
                 return false;
@@ -107,16 +116,20 @@ public class NPCSummonManager {
         }
 
         int maxSummons = plugin.getConfig().getInt("npc_summon.max_summons_per_player", 1);
-        List<UUID> owned = playerSummons.computeIfAbsent(summoner.getUniqueId(), k -> new ArrayList<>());
-        if (!bypass && owned.size() >= maxSummons) {
+        List<UUID> owned = playerSummons.getOrDefault(owner.getUniqueId(), List.of());
+        if (!summoner.isOp() && !summoner.hasPermission("reanimatemc.summon.admin") && owned.size() >= maxSummons) {
             summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_max_summons",
                     "max", String.valueOf(maxSummons)));
             return false;
         }
 
-        // If a target is specified, the NPC belongs to the target, not the summoner.
-        // The summoner is just the caster — they pay the cost and cooldown.
-        Player owner = (targetPlayer != null) ? targetPlayer : summoner;
+        if (!bypass && !hasSummonItem(summoner)) return false;
+        double cost = bypass ? 0 : cfg(type.name().toLowerCase(Locale.ROOT) + ".summon_cost", 0);
+        if (!validPrice(summoner, cost)) return false;
+        if (cost > 0 && vault.getBalance(summoner) < cost) {
+            insufficientFunds(summoner, cost);
+            return false;
+        }
 
         long lifetime = resolveLifetime(summoner, type);
         Location spawnLoc = owner.getLocation().add(2, 0, 0);
@@ -131,20 +144,31 @@ public class NPCSummonManager {
 
         NPCSummonedEvent event = new NPCSummonedEvent(summoner, npc);
         Bukkit.getPluginManager().callEvent(event);
-        if (event.isCancelled()) {
+        if (event.isCancelled() || !entity.isValid() || !owner.isOnline() || !summoner.isOnline()
+                || (!bypass && !hasSummonItem(summoner))) {
             entity.remove();
             return false;
         }
 
-        activeNPCs.put(npc.getId(), npc);
-        entityIndex.put(entity.getUniqueId(), npc);
-        owned.add(npc.getId());
+        if (cost > 0 && !vault.withdraw(summoner, cost)) {
+            entity.remove();
+            insufficientFunds(summoner, cost);
+            return false;
+        }
+        register(npc);
 
-        if (!bypass) {
-            long cooldownSec = (long) cfg(type.name().toLowerCase() + ".summon_cooldown", 300.0);
-            typeCooldowns
-                    .computeIfAbsent(summoner.getUniqueId(), k -> new EnumMap<>(ReanimatorType.class))
-                    .put(type, System.currentTimeMillis() + cooldownSec * 1000L);
+        if (!bypass && checkCooldown) {
+            long seconds = (long) GameplayRules.bounded(cfg(type.name().toLowerCase(Locale.ROOT) + ".summon_cooldown", 300), 0, Integer.MAX_VALUE);
+            if (seconds > 0) {
+                UUID id = summoner.getUniqueId();
+                long until = System.currentTimeMillis() + seconds * 1000L;
+                var cooldowns = typeCooldowns.computeIfAbsent(id, k -> new EnumMap<>(ReanimatorType.class));
+                cooldowns.put(type, until);
+                Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    cooldowns.remove(type, until);
+                    if (cooldowns.isEmpty()) typeCooldowns.remove(id, cooldowns);
+                }, seconds * 20);
+            }
         }
 
         playSpawnEffects(spawnLoc, type);
@@ -155,8 +179,8 @@ public class NPCSummonManager {
                 + ReanimateMC.lang.get("npc_summoned", "type", type.getDisplayName())
                 + (lifetimeMsg.isEmpty() ? "" : " " + lifetimeMsg));
         // If summoner summoned for someone else, notify the recipient
-        if (targetPlayer != null && !targetPlayer.getUniqueId().equals(summoner.getUniqueId())) {
-            targetPlayer.sendMessage(ChatColor.GREEN
+        if (!owner.getUniqueId().equals(summoner.getUniqueId())) {
+            owner.sendMessage(ChatColor.GREEN
                     + ReanimateMC.lang.get("npc_summoned_for_you",
                             "type", type.getDisplayName(),
                             "player", summoner.getName()));
@@ -164,59 +188,47 @@ public class NPCSummonManager {
         return true;
     }
 
-    /**
-     * Summons one NPC of the given type for each player in {@code team},
-     * charging the {@code summoner} for each one via Vault.
-     *
-     * <p>Cost: {@code npc_summon.<type>.summon_cost} per player in the team.
-     * If the summoner has {@code reanimatemc.summon.overridecost} or is OP,
-     * no charge is applied.
-     *
-     * @return number of NPCs successfully summoned
-     */
+    private boolean hasSummonItem(Player player) {
+        if (!plugin.getConfig().getBoolean("npc_summon.require_item", false)) return true;
+        String name = plugin.getConfig().getString("npc_summon.required_item", "NETHER_STAR");
+        Material required = Material.matchMaterial(name);
+        // During conversion the main hand may already hold item_to_summon_golem.
+        if (required != null && !required.isAir() && required.isItem()
+                && (player.getInventory().getItemInMainHand().getType() == required
+                || player.getInventory().getItemInOffHand().getType() == required)) return true;
+        player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_hold_item", "item", name));
+        return false;
+    }
+
+    private boolean validPrice(Player payer, double price) {
+        if (!Double.isFinite(price) || price < 0 || (price > 0 && (vault == null || !vault.isEnabled()))) {
+            payer.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_payment_unavailable"));
+            return false;
+        }
+        return true;
+    }
+
+    private void insufficientFunds(Player payer, double cost) {
+        payer.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_team_insufficient_funds",
+                "cost", vault.format(cost), "count", "1"));
+    }
+
+    private void register(ReanimatorNPC npc) {
+        behaviors.get(npc.getType()).onSpawn(npc, (IronGolem) npc.getEntity());
+        activeNPCs.put(npc.getId(), npc);
+        entityIndex.put(npc.getEntity().getUniqueId(), npc);
+        playerSummons.computeIfAbsent(npc.getOwnerId(), k -> new ArrayList<>()).add(npc.getId());
+    }
+
+    /** One cooldown per batch, one payment per successfully spawned NPC. */
     public int summonTeam(Player summoner, ReanimatorType type, List<Player> team) {
-        if (!plugin.getConfig().getBoolean("npc_summon.enabled", false)) {
-            summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_summon_disabled"));
-            return 0;
-        }
-        if (!summoner.hasPermission("reanimatemc.summon") && !summoner.isOp()) {
-            summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("no_permission"));
-            return 0;
-        }
-        if (!summoner.hasPermission("reanimatemc.summon.use." + type.name().toLowerCase()) && !summoner.isOp()) {
-            summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_no_type_permission",
-                    "type", type.getDisplayName()));
-            return 0;
-        }
-
-        boolean bypass = summoner.hasPermission("reanimatemc.summon.overridecost") || summoner.isOp();
-        double costPerPlayer = plugin.getConfig().getDouble(
-                "npc_summon." + type.name().toLowerCase() + ".summon_cost", 0.0);
-        double totalCost = bypass ? 0.0 : costPerPlayer * team.size();
-
-        if (!bypass && totalCost > 0 && vault != null && vault.isEnabled()) {
-            if (vault.getBalance(summoner) < totalCost) {
-                summoner.sendMessage(ChatColor.RED + ReanimateMC.lang.get(
-                        "npc_team_insufficient_funds",
-                        "cost", vault.format(totalCost),
-                        "count", String.valueOf(team.size())));
-                return 0;
-            }
-            vault.withdraw(summoner, totalCost);
-            summoner.sendMessage(ChatColor.YELLOW + ReanimateMC.lang.get(
-                    "npc_team_charged",
-                    "cost", String.valueOf(totalCost),
-                    "count", String.valueOf(team.size())));
-        }
-
         int count = 0;
+        Set<UUID> seen = new HashSet<>();
         for (Player member : team) {
-            if (summon(summoner, type, member)) count++;
+            if (seen.add(member.getUniqueId()) && summonOne(summoner, type, member, count == 0)) count++;
         }
-        summoner.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get(
-                "npc_team_summoned",
-                "count", String.valueOf(count),
-                "type", type.getDisplayName()));
+        summoner.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("npc_team_summoned",
+                "count", String.valueOf(count), "type", type.getDisplayName()));
         return count;
     }
 
@@ -276,9 +288,15 @@ public class NPCSummonManager {
             player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_none_active"));
             return 0;
         }
-        if (useCost && vault.isEnabled()) {
+        npcs.removeIf(n -> n.getExpiresAt() <= 0);
+        if (npcs.isEmpty() || npcs.stream().anyMatch(n -> !GameplayRules.canExtend(n.getExpiresAt(), seconds))) {
+            player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("command_extend_usage"));
+            return 0;
+        }
+        if (useCost && cfg("extend_cost_per_minute", 100.0) != 0) {
             double costPerMinute = plugin.getConfig().getDouble("npc_summon.extend_cost_per_minute", 100.0);
             double cost = costPerMinute * (seconds / 60.0);
+            if (!validPrice(player, cost) || cost == 0) return 0;
             if (!vault.withdraw(player, cost)) {
                 player.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_extend_insufficient_funds",
                         "cost", vault.format(cost)));
@@ -330,7 +348,7 @@ public class NPCSummonManager {
     public List<ReanimatorNPC> getPlayerSummons(Player player) {
         return playerSummons.getOrDefault(player.getUniqueId(), Collections.emptyList())
                 .stream().map(activeNPCs::get)
-                .filter(Objects::nonNull).filter(ReanimatorNPC::isValid)
+                .filter(Objects::nonNull).filter(n -> n.isValid() && !n.isExpired())
                 .collect(Collectors.toList());
     }
 
@@ -348,47 +366,38 @@ public class NPCSummonManager {
 
     /** Called by NPCDamageListener after the golem entity has already died. */
     public void onNPCDied(ReanimatorNPC npc) {
-        fireNPCDismissedEvent(npc, NPCDismissedEvent.Reason.MANUAL);
-        activeNPCs.remove(npc.getId());
-        entityIndex.remove(npc.getEntity().getUniqueId());
-        cleanupPlayerEntry(npc);
+        removeNPC(npc, NPCDismissedEvent.Reason.MANUAL);
+    }
+
+    private LivingEntity protectorFor(Player owner) {
+        double range = cfg("protector.intercept_distance", 6);
+        for (UUID id : playerSummons.getOrDefault(owner.getUniqueId(), List.of())) {
+            ReanimatorNPC npc = activeNPCs.get(id);
+            if (npc != null && npc.getType() == ReanimatorType.PROTECTOR && npc.isValid() && !npc.isExpired()
+                    && npc.getEntity() instanceof LivingEntity entity && entity.getWorld() == owner.getWorld()
+                    && entity.getLocation().distance(owner.getLocation()) <= range) return entity;
+        }
+        return null;
     }
 
     public double getInterceptRatio(Player victim, Entity attacker) {
-        for (ReanimatorNPC npc : activeNPCs.values()) {
-            if (npc.getType() != ReanimatorType.PROTECTOR) continue;
-            if (!npc.getOwnerId().equals(victim.getUniqueId())) continue;
-            if (!npc.isValid()) continue;
-            if (npc.getEntity().getLocation().distance(victim.getLocation())
-                    > cfg("protector.intercept_distance", 6.0)) continue;
-            Set<UUID> seen = interceptedThisTick.computeIfAbsent(victim.getUniqueId(), k -> new HashSet<>());
-            if (attacker != null && !seen.add(attacker.getUniqueId())) continue;
-            return cfg("protector.damage_transfer_ratio", 0.75);
-        }
-        return 0.0;
+        if (!plugin.getConfig().getBoolean("npc_summon.enabled") || protectorFor(victim) == null) return 0;
+        Set<UUID> seen = interceptedThisTick.computeIfAbsent(victim.getUniqueId(), k -> new HashSet<>());
+        if (attacker != null && !seen.add(attacker.getUniqueId())) return 0;
+        return GameplayRules.bounded(cfg("protector.damage_transfer_ratio", 0.75), 0, 1);
     }
 
     public void applyTransferredDamage(Player victim, double absorbed) {
-        for (ReanimatorNPC npc : activeNPCs.values()) {
-            if (npc.getType() != ReanimatorType.PROTECTOR) continue;
-            if (!npc.getOwnerId().equals(victim.getUniqueId())) continue;
-            if (!npc.isValid() || !(npc.getEntity() instanceof LivingEntity)) continue;
-            LivingEntity golem = (LivingEntity) npc.getEntity();
-            // Use damage() so Bukkit processes the death event naturally when HP reaches 0
-            golem.damage(absorbed);
-            golem.getWorld().spawnParticle(Particle.CRIT,
-                    golem.getLocation().add(0, 1, 0), 6, 0.3, 0.3, 0.3);
-            break;
-        }
+        LivingEntity golem = protectorFor(victim);
+        if (golem == null || absorbed <= 0) return;
+        golem.damage(absorbed);
+        golem.getWorld().spawnParticle(Particle.CRIT, golem.getLocation().add(0, 1, 0), 6, 0.3, 0.3, 0.3);
     }
 
     public void cleanup() {
         persistence.save(activeNPCs.values());
         for (ReanimatorNPC npc : new ArrayList<>(activeNPCs.values())) {
-            Player owner = Bukkit.getPlayer(npc.getOwnerId());
-            Bukkit.getPluginManager().callEvent(
-                    new NPCDismissedEvent(owner, npc, NPCDismissedEvent.Reason.PLUGIN_DISABLE));
-            npc.remove();
+            removeNPC(npc, NPCDismissedEvent.Reason.PLUGIN_DISABLE);
         }
         activeNPCs.clear();
         entityIndex.clear();
@@ -400,51 +409,43 @@ public class NPCSummonManager {
     // Persistence
     // ═══════════════════════════════════════════════════════════════════════════
 
-    private void restoreFromDisk() {
-        List<NPCPersistenceManager.PendingRestore> pending = persistence.load();
-        for (NPCPersistenceManager.PendingRestore pr : pending) {
-            Player target = pr.targetId != null ? Bukkit.getPlayer(pr.targetId) : null;
-            // Use the saved remaining lifetime, not the config default
-            summonWithLifetime(pr.owner, pr.type, target, pr.lifetimeSeconds);
-        }
-        if (!pending.isEmpty()) {
-            plugin.getLogger().info("[ReanimateMC] Restored " + pending.size() + " NPC(s) from disk.");
+    public void restore(Player owner) {
+        if (!owner.isOnline() || owner.isDead() || !plugin.getConfig().getBoolean("npc_summon.enabled")) return;
+        for (SavedNPC saved : persistence.take(owner.getUniqueId())) {
+            if (saved.expired(System.currentTimeMillis())) continue;
+            ReanimatorType type = ReanimatorType.valueOf(saved.type());
+            Entity entity = spawnEntity(owner.getLocation().add(2, 0, 0), type);
+            if (entity == null) {
+                persistence.queue(saved);
+                continue;
+            }
+            ReanimatorNPC npc = new ReanimatorNPC(owner.getUniqueId(), owner.getName(), entity, type, 0);
+            npc.restoreDeadline(saved.expiresAt());
+            npc.setTargetPlayerId(saved.target());
+            if (saved.health() > 0 && entity instanceof LivingEntity living) {
+                living.setHealth(Math.min(living.getMaxHealth(), saved.health()));
+            }
+            NPCSummonedEvent event = new NPCSummonedEvent(owner, npc);
+            Bukkit.getPluginManager().callEvent(event);
+            if (event.isCancelled() || !npc.isValid()) {
+                entity.remove();
+                persistence.queue(saved);
+            } else {
+                register(npc);
+            }
         }
     }
 
-    /**
-     * Internal summon that overrides the lifetime from config with an explicit
-     * value. Used by persistence restore so golems don't get a fresh lifetime
-     * when the owner reconnects — they keep their remaining time.
-     *
-     * @param lifetimeSeconds remaining seconds (0 = unlimited)
-     */
-    private boolean summonWithLifetime(Player summoner, ReanimatorType type,
-                                        Player targetPlayer, long lifetimeSeconds) {
-        Player owner = (targetPlayer != null) ? targetPlayer : summoner;
-        long lifetime = lifetimeSeconds > 0 ? lifetimeSeconds
-                : plugin.getConfig().getLong("npc_summon." + type.name().toLowerCase() + ".lifetime_seconds", 600L);
-
-        Location spawnLoc = owner.getLocation().add(2, 0, 0);
-        Entity entity = spawnEntity(spawnLoc, type);
-        if (entity == null) return false;
-
-        ReanimatorNPC npc = new ReanimatorNPC(owner.getUniqueId(), owner.getName(),
-                entity, type, lifetime);
-        NPCSummonedEvent event = new NPCSummonedEvent(summoner, npc);
-        Bukkit.getPluginManager().callEvent(event);
-        if (event.isCancelled()) { entity.remove(); return false; }
-
-        activeNPCs.put(npc.getId(), npc);
-        entityIndex.put(entity.getUniqueId(), npc);
-        playerSummons.computeIfAbsent(owner.getUniqueId(), k -> new ArrayList<>()).add(npc.getId());
-        behaviors.get(type).onSpawn(npc, (IronGolem) entity);
-        return true;
+    public void onUnload(Entity entity) {
+        ReanimatorNPC npc = getNPCByEntity(entity);
+        if (npc == null || entity.isDead() || npc.isExpired()) return;
+        persistence.queue(NPCPersistenceManager.snapshot(npc));
+        untrack(npc);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            Player owner = Bukkit.getPlayer(npc.getOwnerId());
+            if (owner != null) restore(owner);
+        });
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // Tasks
-    // ═══════════════════════════════════════════════════════════════════════════
 
     private void startBehaviorTask() {
         new BukkitRunnable() {
@@ -467,12 +468,7 @@ public class NPCSummonManager {
                 for (ReanimatorNPC npc : expired) {
                     if (!activeNPCs.containsKey(npc.getId())) continue; // already removed
                     if (npc.isExpired()) notifyExpiry(npc);
-                    fireNPCDismissedEvent(npc, npc.isExpired()
-                            ? NPCDismissedEvent.Reason.EXPIRED : NPCDismissedEvent.Reason.MANUAL);
-                    entityIndex.remove(npc.getEntity().getUniqueId());
-                    npc.remove();
-                    activeNPCs.remove(npc.getId());
-                    cleanupPlayerEntry(npc);
+                    removeNPC(npc, npc.isExpired() ? NPCDismissedEvent.Reason.EXPIRED : NPCDismissedEvent.Reason.MANUAL);
                 }
             }
         }.runTaskTimer(plugin, 20L, 20L);
@@ -512,10 +508,22 @@ public class NPCSummonManager {
 
         if (owner == null || !owner.isOnline()) {
             long timeout = plugin.getConfig().getLong("npc_summon.offline_timeout", 300) * 1000L;
-            if (System.currentTimeMillis() - npc.getSummonTime() > timeout) {
+            if (System.currentTimeMillis() - offlineSince.computeIfAbsent(npc.getId(), k -> System.currentTimeMillis()) >= timeout) {
                 removeNPC(npc, NPCDismissedEvent.Reason.OFFLINE_TIMEOUT);
             }
             return;
+        }
+
+        offlineSince.remove(npc.getId());
+        if (!plugin.getConfig().getBoolean("npc_summon.enabled") || owner.isDead()
+                || reviveInProgress.containsKey(npc.getId())) return;
+        if (owner.getWorld() != entity.getWorld()) {
+            mob.setTarget(null);
+            entity.teleport(owner.getLocation());
+            return;
+        }
+        if (koManager.isKO(owner) && npc.getType() == ReanimatorType.PROTECTOR) {
+            koManager.sendDistressForced(owner);
         }
 
         // Priority 1: owner KO — only types that can revive the owner do so.
@@ -526,6 +534,9 @@ public class NPCSummonManager {
         }
         if (koManager.isKO(owner) && typeCanRevive) {
             mob.setTarget(null);
+            if (entity.getLocation().distance(owner.getLocation()) > cfg(npc, "teleport_threshold", 20)) {
+                entity.teleport(owner.getLocation().add(1, 0, 0));
+            }
             mob.getPathfinder().moveTo(owner.getLocation());
             if (entity.getLocation().distance(owner.getLocation())
                     < cfg(npc, "revive_distance", DEFAULT_REVIVE_DIST)) {
@@ -540,7 +551,6 @@ public class NPCSummonManager {
                 npc.setProtectorWarned(true);
                 owner.sendMessage(ChatColor.GOLD + ReanimateMC.lang.get("npc_protector_no_revive_warning",
                         "type", npc.getType().getDisplayName()));
-                koManager.sendDistressForced(owner);
             }
         } else if (!koManager.isKO(owner)) {
             npc.setProtectorWarned(false);
@@ -548,7 +558,10 @@ public class NPCSummonManager {
 
         // Priority 2: explicit target KO — behavior decides if this type can revive
         Player target = npc.getTargetPlayerId() != null ? Bukkit.getPlayer(npc.getTargetPlayerId()) : null;
-        if (target != null && koManager.isKO(target) && behaviors.get(npc.getType()).canRevive()) {
+        if (target == null || !koManager.isKO(target) || target.getWorld() != owner.getWorld()
+                || target.getLocation().distance(owner.getLocation()) > cfg(npc, "max_leash_distance", 12)) {
+            npc.setTargetPlayerId(null);
+        } else if (behaviors.get(npc.getType()).canRevive()) {
             mob.setTarget(null);
             mob.getPathfinder().moveTo(target.getLocation());
             if (entity.getLocation().distance(target.getLocation())
@@ -559,12 +572,11 @@ public class NPCSummonManager {
             return;
         }
 
-        // Priority 3: per-type idle (every 3 seconds)
-        if (npc.getBehaviorTick() % 3 == 0) {
+        // Follow first so an idle behavior can override navigation to reach an ally.
+        followOwner(mob, entity, npc, owner);
+        if (npc.getType() == ReanimatorType.HEALER || npc.getBehaviorTick() % 3 == 0) {
             behaviors.get(npc.getType()).onIdleTick(npc, mob, owner);
         }
-
-        followOwner(mob, entity, npc, owner);
     }
 
     // ── Public: command-triggered revive ─────────────────────────────────────
@@ -585,6 +597,7 @@ public class NPCSummonManager {
      * @return {@code true} if the revive was started, {@code false} with an error message already sent.
      */
     public boolean startCommandRevive(Player caller, Player target) {
+        if (!plugin.getConfig().getBoolean("npc_summon.enabled")) return false;
         ReanimatorNPC healer = getActiveHealerNPC(caller);
         if (healer == null) {
             caller.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_no_healer_active"));
@@ -594,7 +607,8 @@ public class NPCSummonManager {
             caller.sendMessage(ChatColor.RED + ReanimateMC.lang.get("player_not_ko"));
             return false;
         }
-        if (reviveInProgress.containsValue(target.getUniqueId())) {
+        if (koManager.isKO(caller) || caller.isDead() || !caller.hasPermission("reanimatemc.revive")) return false;
+        if (reviveInProgress.containsKey(healer.getId()) || reviveInProgress.containsValue(target.getUniqueId())) {
             caller.sendMessage(ChatColor.RED + ReanimateMC.lang.get("npc_already_reviving"));
             return false;
         }
@@ -602,20 +616,23 @@ public class NPCSummonManager {
         boolean requireItem = plugin.getConfig().getBoolean("reanimation.require_special_item", true);
         String requiredItem = plugin.getConfig().getString("reanimation.required_item", "GOLDEN_APPLE");
         org.bukkit.inventory.ItemStack inHand = caller.getInventory().getItemInMainHand();
-        if (requireItem && (inHand == null || !inHand.getType().toString().equalsIgnoreCase(requiredItem))) {
+        if (requireItem && (inHand.getType().isAir() || !inHand.getType().toString().equalsIgnoreCase(requiredItem))) {
             caller.sendMessage(ChatColor.RED + ReanimateMC.lang.get("special_item_required", "item", requiredItem));
             return false;
         }
 
         // Teleport healer to target
-        healer.getEntity().teleport(target.getLocation().add(1.5, 0, 0));
+        if (!healer.getEntity().teleport(target.getLocation().add(1.5, 0, 0))) {
+            caller.sendMessage(ChatColor.RED + ReanimateMC.lang.get("revive_cancelled"));
+            return false;
+        }
 
         // Notify target
         target.sendMessage(ChatColor.GOLD + ReanimateMC.lang.get("npc_reviving_you",
                 "player", caller.getName(), "type", healer.getType().getDisplayName()));
 
-        startTimedRevive(healer, target, caller, requireItem ? inHand : null);
-        caller.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("revive_start"));
+        startTimedRevive(healer, target, caller, requireItem ? inHand.getType() : null, true);
+        caller.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("revive_progress"));
         return true;
     }
 
@@ -628,7 +645,7 @@ public class NPCSummonManager {
         return playerSummons.getOrDefault(player.getUniqueId(), Collections.emptyList())
                 .stream()
                 .map(activeNPCs::get)
-                .filter(n -> n != null && n.isValid() && n.getType() == ReanimatorType.HEALER)
+                .filter(n -> n != null && n.isValid() && !n.isExpired() && n.getType() == ReanimatorType.HEALER)
                 .findFirst()
                 .orElse(null);
     }
@@ -637,8 +654,8 @@ public class NPCSummonManager {
 
     private void performRevive(ReanimatorNPC npc, Player target, Player reviver) {
         // If already reviving this target, skip
-        if (reviveInProgress.containsKey(npc.getId())) return;
-        startTimedRevive(npc, target, reviver, null);
+        if (reviveInProgress.containsKey(npc.getId()) || reviveInProgress.containsValue(target.getUniqueId())) return;
+        startTimedRevive(npc, target, reviver, null, false);
     }
 
     /**
@@ -648,15 +665,27 @@ public class NPCSummonManager {
      * On completion calls {@link KOManager#revive} and fires behavior callback.
      */
     private void startTimedRevive(ReanimatorNPC npc, Player target, Player reviver,
-                                   org.bukkit.inventory.ItemStack itemToConsume) {
+                                   Material itemToConsume, boolean command) {
+        var session = koManager.getKOData(target);
+        if (npc.getEntity() instanceof Mob mob) mob.getPathfinder().stopPathfinding();
         reviveInProgress.put(npc.getId(), target.getUniqueId());
 
-        int totalTicks = (int) cfg(npc, "revive_duration_ticks", 100.0);
+        int totalTicks = Math.max(1, (int) cfg(npc, "revive_duration_ticks", 100.0));
         final int[] elapsed = {0};
 
-        int taskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(plugin, () -> {
+        int taskId = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
             // Abort conditions
-            if (!npc.isValid() || !target.isOnline() || !koManager.isKO(target)) {
+            if (!npc.isValid() || npc.isExpired() || !target.isOnline() || target.isDead()
+                    || !plugin.getConfig().getBoolean("npc_summon.enabled")
+                    || koManager.getKOData(target) != session || !reviver.isOnline() || reviver.isDead()
+                    || npc.getEntity().getWorld() != target.getWorld()
+                    || npc.getEntity().getLocation().distance(target.getLocation()) > cfg(npc, "revive_distance", DEFAULT_REVIVE_DIST)
+                    || (!command && reviver != target && (koManager.isKO(reviver)
+                        || reviver.getWorld() != target.getWorld()
+                        || reviver.getLocation().distance(target.getLocation()) > cfg(npc, "max_leash_distance", 12)))
+                    || (command && (koManager.isKO(reviver) || !reviver.hasPermission("reanimatemc.revive")))
+                    || (itemToConsume != null && reviver.getInventory().getItemInMainHand().getType() != itemToConsume)) {
+                if (command && reviver.isOnline()) reviver.sendMessage(ChatColor.RED + ReanimateMC.lang.get("revive_cancelled"));
                 cancelReviveTask(npc);
                 return;
             }
@@ -680,14 +709,12 @@ public class NPCSummonManager {
             // Completion
             if (elapsed[0] >= totalTicks) {
                 cancelReviveTask(npc);
-                if (itemToConsume != null && reviver.isOnline()) {
-                    org.bukkit.inventory.ItemStack current = reviver.getInventory().getItemInMainHand();
-                    if (current != null && current.getType() == itemToConsume.getType()) {
-                        int newAmt = current.getAmount() - 1;
-                        reviver.getInventory().setItemInMainHand(newAmt <= 0 ? null : current);
-                        if (newAmt > 0) current.setAmount(newAmt);
-                    }
+                if (itemToConsume != null) {
+                    ItemStack stack = reviver.getInventory().getItemInMainHand();
+                    stack.setAmount(stack.getAmount() - 1);
+                    reviver.getInventory().setItemInMainHand(stack.getAmount() == 0 ? null : stack);
                 }
+
                 koManager.revive(target, reviver);
                 target.getWorld().spawnParticle(Particle.HEART, target.getLocation().add(0, 2, 0), 10, 0.5, 0.5, 0.5);
                 target.getWorld().playSound(target.getLocation(), Sound.BLOCK_ENCHANTMENT_TABLE_USE, 1.0f, 1.5f);
@@ -695,7 +722,7 @@ public class NPCSummonManager {
                 target.sendMessage(ChatColor.GREEN + ReanimateMC.lang.get("revived_by", "player",
                         npc.getType().getDisplayName()));
             }
-        }, 0L, 1L);
+        }, 0L, 1L).getTaskId();
 
         reviveTasks.put(npc.getId(), taskId);
     }
@@ -762,10 +789,16 @@ public class NPCSummonManager {
         if (world == null) return null;
         NPCBehavior behavior = behaviors.get(type);
         IronGolem golem = (IronGolem) world.spawnEntity(location, EntityType.IRON_GOLEM);
+        if (!golem.isValid()) return null;
+        golem.setPersistent(false);
         golem.setPlayerCreated(true);
         golem.setGlowing(true);
         golem.setCustomNameVisible(true);
-        behavior.onSpawn(null, golem);
+        var health = golem.getAttribute(Attribute.MAX_HEALTH);
+        if (health != null) {
+            health.setBaseValue(GameplayRules.bounded(behavior.getMaxHp(), 1, 1024));
+            golem.setHealth(health.getValue());
+        }
         return golem;
     }
 
@@ -796,11 +829,11 @@ public class NPCSummonManager {
     // ═══════════════════════════════════════════════════════════════════════════
 
     private long resolveLifetime(Player player, ReanimatorType type) {
-        long configLifetime = (long) cfg(type.name().toLowerCase() + ".lifetime_seconds", 0.0);
+        long configLifetime = (long) cfg(type.name().toLowerCase(Locale.ROOT) + ".lifetime_seconds", 0.0);
         long metaLifetime   = 0L;
-        String prefix = "reanimatemc.summon.lifetime." + type.name().toLowerCase() + ".";
+        String prefix = "reanimatemc.summon.lifetime." + type.name().toLowerCase(Locale.ROOT) + ".";
         for (org.bukkit.permissions.PermissionAttachmentInfo pai : player.getEffectivePermissions()) {
-            String perm = pai.getPermission().toLowerCase();
+            String perm = pai.getPermission().toLowerCase(Locale.ROOT);
             if (perm.startsWith(prefix) && pai.getValue()) {
                 try {
                     long val = Long.parseLong(perm.substring(prefix.length()));
@@ -853,7 +886,7 @@ public class NPCSummonManager {
     }
 
     private double cfg(ReanimatorNPC npc, String key, double def) {
-        return cfg(npc.getType().name().toLowerCase() + "." + key, def);
+        return cfg(npc.getType().name().toLowerCase(Locale.ROOT) + "." + key, def);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -861,16 +894,22 @@ public class NPCSummonManager {
     // ═══════════════════════════════════════════════════════════════════════════
 
     private void removeNPC(ReanimatorNPC npc, NPCDismissedEvent.Reason reason) {
+        if (!untrack(npc)) return;
         fireNPCDismissedEvent(npc, reason);
-        entityIndex.remove(npc.getEntity().getUniqueId());
         npc.remove();
-        activeNPCs.remove(npc.getId());
-        cleanupPlayerEntry(npc);
     }
 
-    private void cleanupPlayerEntry(ReanimatorNPC npc) {
+    private boolean untrack(ReanimatorNPC npc) {
+        if (!activeNPCs.remove(npc.getId(), npc)) return false;
+        cancelReviveTask(npc);
+        offlineSince.remove(npc.getId());
+        entityIndex.remove(npc.getEntity().getUniqueId());
         List<UUID> list = playerSummons.get(npc.getOwnerId());
-        if (list != null) list.remove(npc.getId());
+        if (list != null) {
+            list.remove(npc.getId());
+            if (list.isEmpty()) playerSummons.remove(npc.getOwnerId());
+        }
+        return true;
     }
 
     private void fireNPCDismissedEvent(ReanimatorNPC npc, NPCDismissedEvent.Reason reason) {

@@ -4,7 +4,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
 
-public class PlayerKOEvent extends Event {
+public class PlayerKOEvent extends Event implements org.bukkit.event.Cancellable {
     private static final HandlerList handlers = new HandlerList();
     private final Player player;
     private final int duration;

@@ -3,7 +3,9 @@ package fr.jachou.reanimatemc.listeners;
 import fr.jachou.reanimatemc.managers.KOManager;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
@@ -16,7 +18,7 @@ public class TotemListener implements Listener {
         this.koManager = koManager;
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onUseTotem(PlayerInteractEvent event) {
         Action action = event.getAction();
         if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) {
@@ -28,28 +30,15 @@ public class TotemListener implements Listener {
             return;
         }
 
-        ItemStack item = event.getItem();
-        if (item == null || item.getType() != Material.TOTEM_OF_UNDYING) {
-            return;
-        }
-
+        EquipmentSlot slot = event.getHand();
+        if (event.useItemInHand() == Event.Result.DENY || event.getMaterial() != Material.TOTEM_OF_UNDYING
+                || (slot != EquipmentSlot.HAND && slot != EquipmentSlot.OFF_HAND)) return;
+        // The hand can have changed since the interaction was created.
+        ItemStack item = player.getInventory().getItem(slot);
+        if (item.getType() != Material.TOTEM_OF_UNDYING || item.getAmount() < 1) return;
         event.setCancelled(true);
-        // Consume one totem from the hand used
-        if (event.getHand() == EquipmentSlot.HAND) {
-            ItemStack hand = player.getInventory().getItemInMainHand();
-            if (hand.getAmount() <= 1) {
-                player.getInventory().setItemInMainHand(null);
-            } else {
-                hand.setAmount(hand.getAmount() - 1);
-            }
-        } else if (event.getHand() == EquipmentSlot.OFF_HAND) {
-            ItemStack hand = player.getInventory().getItemInOffHand();
-            if (hand.getAmount() <= 1) {
-                player.getInventory().setItemInOffHand(null);
-            } else {
-                hand.setAmount(hand.getAmount() - 1);
-            }
-        }
+        item.setAmount(item.getAmount() - 1);
+        player.getInventory().setItem(slot, item.getAmount() == 0 ? null : item);
 
         koManager.revive(player, player);
     }

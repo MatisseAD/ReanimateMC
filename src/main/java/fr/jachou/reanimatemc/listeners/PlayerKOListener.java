@@ -13,18 +13,12 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityToggleSwimEvent;
 import org.bukkit.event.player.*;
 
-import java.util.HashMap;
+import fr.jachou.reanimatemc.utils.GameplayRules;
 import java.util.List;
-import java.util.Map;
-import java.util.UUID;
 
 public class PlayerKOListener implements Listener {
 
     private final KOManager koManager;
-
-    // Minimum ms between throttled events (cancel message / distress signal).
-    private static final long CANCEL_THROTTLE_MS = 3000L;
-    private final Map<UUID, Long> lastCancelTime = new HashMap<>();
 
     public PlayerKOListener(KOManager koManager) {
         this.koManager = koManager;
@@ -38,42 +32,42 @@ public class PlayerKOListener implements Listener {
         if (!(entity instanceof Player)) return;
         Player player = (Player) entity;
         if (!koManager.isKO(player)) return;
-        KOData data = koManager.getKOData(player);
-        if (!data.isCrawling()) return;
-        if (!event.isSwimming()) {
+        if (!event.isSwimming() && ReanimateMC.getInstance().getConfig().getBoolean("prone.enabled", true)) {
             event.setCancelled(true);
-            Bukkit.getScheduler().runTaskLater(ReanimateMC.getInstance(), () -> {
-                if (koManager.isKO(player) && data.isCrawling()) {
-                    player.setSwimming(true);
-                }
-            }, 1L);
         }
     }
 
-    // ── Surrender: sneak-down starts, sneak-up cancels ───────────────────────
-    //
-    // Crawl mode: the swim state generates repeated isSneaking=true events.
-    // Guard: if a surrender task is already running, ignore additional sneak-down
-    // events so the timer is not restarted. Sneak-up always cancels.
-
-    @EventHandler
+    @EventHandler(ignoreCancelled = true)
     public void onPlayerSneak(PlayerToggleSneakEvent event) {
         Player player = event.getPlayer();
         if (!koManager.isKO(player)) return;
-        event.setCancelled(true);
         KOData data = koManager.getKOData(player);
 
         if (event.isSneaking()) {
             // Ignore repeated sneak-down if timer is already running (crawl spam fix)
+            long now = System.currentTimeMillis();
+            int window = ReanimateMC.getInstance().getConfig().getInt("knockout.distress.bedrock_doubletap_ms", 400);
+            if (window > 0 && now - data.getLastSneakTime() <= window) {
+                data.setLastSneakTime(0);
+                cancelSurrender(player, data, false);
+                // Releasing the first tap usually sent the signal already.
+                if (now - data.getLastDistressTime() > window) koManager.sendDistress(player);
+                return;
+            }
+            data.setLastSneakTime(now);
             if (data.getSuicideTaskId() != -1) return;
 
             long seconds = ReanimateMC.getInstance().getConfig()
                     .getLong("knockout.suicide_hold_seconds", 3);
-            int task = Bukkit.getScheduler().scheduleSyncDelayedTask(
+            int task = Bukkit.getScheduler().runTaskLater(
                     ReanimateMC.getInstance(),
-                    () -> { if (koManager.isKO(player)) koManager.suicide(player); },
-                    seconds * 20L
-            );
+                    () -> {
+                        if (koManager.getKOData(player) != data) return;
+                        data.setSuicideTaskId(-1);
+                        if (player.isOnline() && player.isSneaking()) koManager.suicide(player);
+                    },
+                    Math.max(1, seconds) * 20L
+            ).getTaskId();
             data.setSuicideTaskId(task);
             player.sendMessage(ReanimateMC.lang.get("suicide_start", "time", String.valueOf(seconds)));
 
@@ -85,10 +79,7 @@ public class PlayerKOListener implements Listener {
 
     // ── Surrender cancel: Q / drop key (Bedrock primary cancel) ──────────────
     //
-    // On Bedrock, when seated on the ArmorStand mount (non-crawl KO), the client
-    // stays visually crouched and never fires a sneak-up event. The drop button
-    // (Q) is always accessible and consistently fires PlayerDropItemEvent via
-    // Geyser. We cancel the item drop and use it as the cancel trigger.
+    // Some mobile clients do not reliably send sneak-up while prone.
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onDropItem(PlayerDropItemEvent event) {
@@ -140,6 +131,11 @@ public class PlayerKOListener implements Listener {
 
     // ── Distress: F key (Java Edition) ───────────────────────────────────────
 
+    @EventHandler(ignoreCancelled = true)
+    public void onRegainHealth(org.bukkit.event.entity.EntityRegainHealthEvent event) {
+        if (event.getEntity() instanceof Player player && koManager.isKO(player)) event.setCancelled(true);
+    }
+
     @EventHandler
     public void onSwapHand(PlayerSwapHandItemsEvent event) {
         if (!koManager.isKO(event.getPlayer())) return;
@@ -165,63 +161,29 @@ public class PlayerKOListener implements Listener {
 
         boolean movementDisabled = ReanimateMC.getInstance().getConfig()
                 .getBoolean("knockout.movement_disabled", true);
-        boolean crawling = data.isCrawling()
-                && ReanimateMC.getInstance().getConfig().getBoolean("prone.allow_crawl", false);
+        boolean crawling = data.isCrawling() && koManager.canCrawl(player);
         boolean surrenderRequireStill = ReanimateMC.getInstance().getConfig()
                 .getBoolean("knockout.surrender_require_still", true);
         boolean crawlAllowJump = ReanimateMC.getInstance().getConfig()
                 .getBoolean("prone.crawl_allow_jump", false);
 
+        if (!movedH && !movedY) return;
         if (!crawling && movementDisabled) {
-            // Full lock mode — block XZ and Y, preserve rotation
-            if (movedH || movedY) {
-                org.bukkit.Location locked = from.clone();
-                locked.setYaw(to.getYaw());
-                locked.setPitch(to.getPitch());
-                event.setTo(locked);
-            }
-            // Even though movement is blocked server-side, if surrender_require_still
-            // is true we still cancel the surrender when any move attempt is detected
-            if ((movedH || movedY) && surrenderRequireStill) {
-                if (data.getSuicideTaskId() != -1) cancelSurrender(player, data, false);
-                if (koManager.isChannelingSelfRevive(player)
-                        && ReanimateMC.getInstance().getConfig()
-                                .getBoolean("self_revive.cancel_on_move", true)) {
-                    koManager.cancelSelfRevive(player, true);
-                }
-            }
-
-        } else if (!crawling && !movementDisabled) {
-            // Movement allowed — but surrender still cancelled on move if configured
-            if ((movedH || movedY) && surrenderRequireStill) {
-                if (data.getSuicideTaskId() != -1) cancelSurrender(player, data, false);
-            }
-            if (movedH && koManager.isChannelingSelfRevive(player)
-                    && ReanimateMC.getInstance().getConfig()
-                            .getBoolean("self_revive.cancel_on_move", true)) {
-                koManager.cancelSelfRevive(player, true);
-            }
-
-        } else {
-            // Crawl mode — allow XZ; optionally block jump
-            if (movedY && !crawlAllowJump && player.getVelocity().getY() > 0.1) {
-                org.bukkit.Location noJump = to.clone();
-                noJump.setY(from.getY());
-                event.setTo(noJump);
-            }
-            // Cancel surrender on movement while crawling if configured
-            if (movedH && surrenderRequireStill) {
-                if (data.getSuicideTaskId() != -1) cancelSurrender(player, data, false);
-            }
-            if (movedH && koManager.isChannelingSelfRevive(player)
-                    && ReanimateMC.getInstance().getConfig()
-                            .getBoolean("self_revive.cancel_on_move", true)) {
-                koManager.cancelSelfRevive(player, true);
-            }
+            org.bukkit.Location locked = from.clone();
+            locked.setYaw(to.getYaw());
+            locked.setPitch(to.getPitch());
+            locked.setY(Math.min(to.getY(), from.getY()));
+            event.setTo(locked);
+        } else if (crawling && movedY && !crawlAllowJump && player.getVelocity().getY() > 0.1) {
+            org.bukkit.Location noJump = to.clone();
+            noJump.setY(from.getY());
+            event.setTo(noJump);
+        }
+        if (surrenderRequireStill) cancelSurrender(player, data, false);
+        if (ReanimateMC.getInstance().getConfig().getBoolean("self_revive.cancel_on_move", true)) {
+            koManager.cancelSelfRevive(player, true);
         }
     }
-
-    // ── Command whitelist ─────────────────────────────────────────────────────
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onCommandPreprocess(PlayerCommandPreprocessEvent event) {
@@ -232,33 +194,13 @@ public class PlayerKOListener implements Listener {
 
         List<String> allowed = ReanimateMC.getInstance().getConfig()
                 .getStringList("knockout.allowed_commands");
-        String msg   = event.getMessage();
-        String cmd   = msg.startsWith("/") ? msg.substring(1) : msg;
-        String label = cmd.split(" ")[0].toLowerCase();
-        String base  = label.contains(":") ? label.substring(label.indexOf(':') + 1) : label;
-
-        boolean isAllowed = allowed.stream()
-                .map(String::toLowerCase)
-                .anyMatch(a -> a.equals(label) || a.equals(base));
-
-        if (!isAllowed) {
+        if (!GameplayRules.commandAllowed(event.getMessage(), allowed)) {
             event.setCancelled(true);
             player.sendMessage(ReanimateMC.lang.get("no_permission_ko"));
         }
     }
 
-    // ── Helper ────────────────────────────────────────────────────────────────
-
-    /**
-     * Cancels the active surrender task.
-     * The cancel message is always sent (never throttled) so the player always
-     * knows the surrender was cancelled.
-     * The distress signal is throttled to once per CANCEL_THROTTLE_MS to avoid
-     * spam when multiple cancel triggers fire in quick succession.
-     *
-     * @param sendDistress true when the player explicitly resisted
-     *                     (sneak-up, Q, right-click). False for passive cancels.
-     */
+    /** Explicit cancellation can trigger distress, subject to the configured cooldown. */
     private void cancelSurrender(Player player, KOData data, boolean sendDistress) {
         if (data.getSuicideTaskId() == -1) return;
         Bukkit.getScheduler().cancelTask(data.getSuicideTaskId());
@@ -267,14 +209,6 @@ public class PlayerKOListener implements Listener {
         // Message is always sent so the player knows the surrender was cancelled
         player.sendMessage(ReanimateMC.lang.get("ko_shift_click_cancelled"));
 
-        if (sendDistress) {
-            // Throttle only the distress signal, not the message
-            long now = System.currentTimeMillis();
-            Long last = lastCancelTime.get(player.getUniqueId());
-            if (last == null || (now - last) >= CANCEL_THROTTLE_MS) {
-                lastCancelTime.put(player.getUniqueId(), now);
-                koManager.sendDistress(player);
-            }
-        }
+        if (sendDistress) koManager.sendDistress(player);
     }
 }

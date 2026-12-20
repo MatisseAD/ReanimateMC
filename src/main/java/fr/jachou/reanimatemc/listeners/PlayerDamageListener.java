@@ -28,11 +28,11 @@ public class PlayerDamageListener implements Listener {
     }
 
     /**
-     * PROTECTOR intercept — runs at HIGHEST so damage is reduced before MONITOR reads it.
+     * PROTECTOR intercept — runs before the lethal damage check.
      * Only fires on EntityDamageByEntity so we have access to the attacker.
      * Skips if the attacker is the owner's own Protector golem (friendly fire).
      */
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlayerDamageByEntity(EntityDamageByEntityEvent event) {
         if (!(event.getEntity() instanceof Player victim)) return;
         if (Utils.isNPC(victim)) return;
@@ -41,7 +41,13 @@ public class PlayerDamageListener implements Listener {
         Entity attacker = event.getDamager();
 
         // Don't intercept hits coming from the player's own Protector
-        if (attacker instanceof IronGolem) return;
+        if (attacker instanceof IronGolem) {
+            var summon = npcSummonManager.getNPCByEntity(attacker);
+            if (summon != null && summon.getOwnerId().equals(victim.getUniqueId())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
 
         double ratio = npcSummonManager.getInterceptRatio(victim, attacker);
         if (ratio <= 0.0) return;
@@ -54,14 +60,10 @@ public class PlayerDamageListener implements Listener {
         npcSummonManager.applyTransferredDamage(victim, absorbed);
     }
 
-    /**
-     * KO trigger — runs at MONITOR to see the final resolved damage value after
-     * all other plugins (and the intercept handler above) have processed it.
-     */
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player)) return;
-        if (!ReanimateMC.getInstance().getConfig().getBoolean("knockout.enabled")) return;
+        if (event.getFinalDamage() <= 0 || player.isDead()) return;
         if (Utils.isNPC(player)) return;
 
         // Track last-damage time for self-revive combat check and cancel-on-damage
@@ -74,28 +76,25 @@ public class PlayerDamageListener implements Listener {
             koManager.cancelSelfRevive(player, true);
         }
 
-        double currentHealth = player.getHealth();
-        double finalDamage   = event.getFinalDamage();
-
-        if (finalDamage >= currentHealth) {
-            if (player.getInventory().getItemInMainHand().getType()  == Material.TOTEM_OF_UNDYING ||
-                player.getInventory().getItemInOffHand().getType()   == Material.TOTEM_OF_UNDYING) {
-                return;
-            }
-
+        if (koManager.isKO(player)) {
             event.setCancelled(true);
-            if (!koManager.isKO(player)) {
-                koManager.setKO(player);
-                player.setHealth(1.0);
+            return;
+        }
+        if (!ReanimateMC.getInstance().getConfig().getBoolean("knockout.enabled")
+                || event.getFinalDamage() < player.getHealth() || player.hasPermission("reanimatemc.bypass")
+                || player.getInventory().getItemInMainHand().getType() == Material.TOTEM_OF_UNDYING
+                || player.getInventory().getItemInOffHand().getType() == Material.TOTEM_OF_UNDYING) return;
 
-                if (ReanimateMC.getInstance().getConfig().getBoolean("knockout.use_particles", true)) {
-                    player.getWorld().spawnParticle(Particle.DUST, player.getLocation(), 10, 0.5, 0.5, 0.5,
-                            new Particle.DustOptions(Color.RED, 1));
-                }
-                if (ReanimateMC.getInstance().getConfig().getBoolean("knockout.heartbeat_sound", true)) {
-                    player.getWorld().playSound(player.getLocation(), Sound.ENTITY_PLAYER_ATTACK_CRIT, 1.0f, 1.0f);
-                }
-            }
+        koManager.setKO(player);
+        if (!koManager.isKO(player)) return; // A cancelled PlayerKOEvent leaves vanilla damage intact.
+        event.setCancelled(true);
+        koManager.trackLastDamage(player);
+        if (ReanimateMC.getInstance().getConfig().getBoolean("knockout.use_particles", true)) {
+            player.getWorld().spawnParticle(Particle.DUST, player.getLocation(), 10, 0.5, 0.5, 0.5,
+                    new Particle.DustOptions(Color.RED, 1));
+        }
+        if (ReanimateMC.getInstance().getConfig().getBoolean("knockout.heartbeat_sound", true)) {
+            player.getWorld().playSound(player.getLocation(), Sound.ENTITY_PLAYER_ATTACK_CRIT, 1.0f, 1.0f);
         }
     }
 }

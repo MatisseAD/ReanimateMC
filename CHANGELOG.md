@@ -5,7 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [1.2.13] — Unreleased
+## [1.2.14] — 2026-12-20
+
+### Audit fixes and upgrade notes
+
+- Corrected K.O. deadlines on reconnect and cleanup of tasks, markers and effects.
+  A cancelled K.O. event preserves the original damage. The operator bypass applies.
+- Recheck rescue items, permissions and targets during timed actions. Manual
+  cooldowns now apply to the rescuer and recipient. Executions require repeated hits.
+- Restricted looting to nearby permitted players and protected menu actions
+  from unrelated inventory clicks and changes in permission.
+- Corrected ownership, group charges, cooldowns and expiration of NPCs.
+  Paid operations require an active Vault economy provider. Preserve offline
+  NPC records and prevent invalid player data from being overwritten.
+- Fixed menu collisions, language fallback and version comparison. Added
+  JUnit and MockBukkit tests and upload the verified JAR in CI.
+- Review [deployment checks and defaults](docs/AUDIT.md) before installing.
+
+---
+
+## [1.2.13] — 2026-06-30
 
 ### Bug Fixes
 

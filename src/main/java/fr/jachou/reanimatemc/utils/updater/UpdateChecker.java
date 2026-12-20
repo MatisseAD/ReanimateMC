@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
 public class UpdateChecker {
     private static final String BASE = "https://api.modrinth.com/v2";
     private static final String PROJECT_SLUG = "reanimatemc";
-    private static final Pattern DIGITS = Pattern.compile("[^0-9.]");
+    private static final Pattern VERSION = Pattern.compile("(?i)^v?([0-9]+(?:[.][0-9]+)*)");
 
     private final HttpClient http;
 
@@ -50,7 +50,6 @@ public class UpdateChecker {
 
             JsonObject latest = arr.get(0).getAsJsonObject();
             String latestVersion = latest.get("version_number").getAsString();
-            String versionId = latest.get("id").getAsString();
             String webUrl = "https://modrinth.com/plugin/" + PROJECT_SLUG + "/version/" + urlify(latestVersion);
 
             if (isOutdated(pluginVersion, latestVersion)) {
@@ -67,19 +66,20 @@ public class UpdateChecker {
     }
 
     private static String urlify(String versionNumber) {
-        return versionNumber;
+        return URLEncoder.encode(versionNumber, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    private static String normalizeGameVersion(String bukkitVersion) {
+    static String normalizeGameVersion(String bukkitVersion) {
         int dash = bukkitVersion.indexOf('-');
         return dash == -1 ? bukkitVersion : bukkitVersion.substring(0, dash);
     }
 
-    private static boolean isOutdated(String current, String remote) {
-        String c = DIGITS.matcher(current).replaceAll("");
-        String r = DIGITS.matcher(remote).replaceAll("");
-        int[] cv = parse(c);
-        int[] rv = parse(r);
+    static boolean isOutdated(String current, String remote) {
+        var c = VERSION.matcher(current.trim());
+        var r = VERSION.matcher(remote.trim());
+        if (!c.find() || !r.find()) return false;
+        int[] cv = parse(c.group(1));
+        int[] rv = parse(r.group(1));
         for (int i = 0; i < 3; i++) {
             if (cv[i] < rv[i]) return true;
             if (cv[i] > rv[i]) return false;

@@ -2,60 +2,57 @@ package fr.jachou.reanimatemc.hooks;
 
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.entity.Player;
-import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 
-/**
- * Thin wrapper around Vault's Economy API.
- *
- * <p>All callers must check {@link #isEnabled()} before calling any economy
- * method. If Vault or an economy provider is absent, methods are no-ops.
- */
+/** Economy operations fail closed when Vault or its provider is unavailable. */
 public final class VaultHook {
-
-    private Economy economy = null;
-    private boolean enabled = false;
+    private final JavaPlugin plugin;
 
     public VaultHook(JavaPlugin plugin) {
-        if (plugin.getServer().getPluginManager().getPlugin("Vault") == null) return;
-        RegisteredServiceProvider<Economy> rsp =
-                plugin.getServer().getServicesManager().getRegistration(Economy.class);
-        if (rsp == null) return;
-        economy = rsp.getProvider();
-        enabled = true;
-        plugin.getLogger().info("[ReanimateMC] Vault economy hooked: " + economy.getName());
+        this.plugin = plugin;
+        Provider current = provider();
+        if (current != null) plugin.getLogger().info("Vault economy hooked: " + current.economy.getName());
     }
 
-    public boolean isEnabled() { return enabled; }
+    // Keep Vault types off this class's field and method signatures, including for reflective callers.
+    private record Provider(Economy economy) {
+        static Provider lookup(JavaPlugin plugin) {
+            var registration = plugin.getServer().getServicesManager().getRegistration(Economy.class);
+            if (registration == null) return null;
+            Economy economy = registration.getProvider();
+            return economy != null && economy.isEnabled() ? new Provider(economy) : null;
+        }
+    }
 
-    /** Returns the player's current balance, or 0 if unavailable. */
+    /** Providers may register after startup or be withdrawn while the server is running. */
+    private Provider provider() {
+        return plugin.getServer().getPluginManager().isPluginEnabled("Vault") ? Provider.lookup(plugin) : null;
+    }
+
+    public boolean isEnabled() {
+        return provider() != null;
+    }
+
     public double getBalance(Player player) {
-        if (!enabled) return 0;
-        return economy.getBalance(player);
+        Provider current = provider();
+        return current == null ? 0 : current.economy.getBalance(player);
     }
 
-    /**
-     * Withdraws {@code amount} from the player.
-     * @return true if the transaction succeeded.
-     */
     public boolean withdraw(Player player, double amount) {
-        if (!enabled) return false;
-        if (!economy.has(player, amount)) return false;
-        return economy.withdrawPlayer(player, amount).transactionSuccess();
+        if (!Double.isFinite(amount) || amount < 0) return false;
+        Provider current = provider();
+        return current != null && current.economy.has(player, amount)
+                && current.economy.withdrawPlayer(player, amount).transactionSuccess();
     }
 
-    /**
-     * Deposits {@code amount} to the player.
-     * @return true if the transaction succeeded.
-     */
     public boolean deposit(Player player, double amount) {
-        if (!enabled) return false;
-        return economy.depositPlayer(player, amount).transactionSuccess();
+        if (!Double.isFinite(amount) || amount < 0) return false;
+        Provider current = provider();
+        return current != null && current.economy.depositPlayer(player, amount).transactionSuccess();
     }
 
-    /** Returns the economy's currency format for the given amount. */
     public String format(double amount) {
-        if (!enabled) return String.valueOf(amount);
-        return economy.format(amount);
+        Provider current = provider();
+        return current == null ? String.valueOf(amount) : current.economy.format(amount);
     }
 }

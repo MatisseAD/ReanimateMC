@@ -2,7 +2,7 @@
 
 New wiki page: https://matissead.github.io/ReanimateMC/
 
-![Version](https://img.shields.io/badge/version-1.2.13-green.svg)
+![Version](https://img.shields.io/badge/version-1.2.14-green.svg)
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.4+-blue.svg)
 ![Paper](https://img.shields.io/badge/Paper-Required-orange.svg)
 
@@ -41,14 +41,18 @@ distress signal for both Java Edition and Bedrock mobile.
 ## Requirements
 
 - **Server:** Paper 1.21.4 or higher (Paper required for NPC pathfinder API and `EntityKnockbackEvent`)
-- **Java:** 17 or higher
+- **Java:** JDK 21 for Paper 1.21.4 and the Maven build
 - **Optional:** Vault + economy plugin, PlaceholderAPI, LuckPerms
 
 ---
 
 ## Installation
 
-1. Drop `ReanimateMC.jar` into `plugins/`.
+To build from source, run `mvn -B -ntp clean verify` with JDK 21 and Maven 3.9.
+The verified plugin is `target/ReanimateMC-1.2.14.jar`. See the
+[French audit and release checklist](docs/AUDIT.md) before upgrading an existing server.
+
+1. Back up `plugins/ReanimateMC/` and place a single copy of the JAR in `plugins/`.
 2. Restart the server.
 3. Edit `plugins/ReanimateMC/config.yml` or use `/rmc config` to open the GUI.
 
@@ -79,10 +83,10 @@ startup and `/rmc reload`; your existing values are never overwritten.
 
 | Section | What it controls |
 |---|---|
-| `language` | Active lang file (`en`, `es`, `de`, `fr`, `it`, `nl`, `ru`, `zh`, `kr`, `pl`, `pt`) |
+| `language` | Active lang file (`en`, `es`, `de`, `fr`, `it`, `ru`, `zh`, `kr`, `pt`) |
 | `reanimation` | Item requirement, hold duration, HP restored, cooldown |
 | `knockout` | Duration, movement lock, effects, surrender, mobs, distress |
-| `execution` | Toggle, hold duration, broadcast |
+| `execution` | Repeated attacks, duration, broadcast |
 | `effects_on_revive` | Temporary effects applied after revival (seconds) |
 | `prone` | Crawl toggle, slowness level, auto-crawl, jump blocking |
 | `self_revive` | Item list, channel time, cooldown, cancel conditions |
@@ -98,6 +102,8 @@ All commands run via `/rmc` or `/reanimatemc`.
 
 | Command | Permission | Description |
 |---|---|---|
+| `/rmc info` | — | Show plugin status and integration state |
+| `/rmc version` | — | Show plugin version |
 | `/rmc help` | — | List all commands in the active language |
 | `/rmc status <player>` | `reanimatemc.status` | Check K.O. state |
 | `/rmc crawl` | `reanimatemc.crawl` | Toggle crawl while K.O.'d |
@@ -121,8 +127,6 @@ Aliases: `/sr` = `/rmc selfrevive`, `/cancelsr` = `/rmc cancelselfrevive`.
 | `/rmc knockout <player>` | `reanimatemc.knockout` | Force K.O. |
 | `/rmc kolist` | `reanimatemc.admin` | List K.O.'d players with time remaining |
 | `/rmc purge` | `reanimatemc.admin` | Remove stale K.O. holograms from all worlds |
-| `/rmc info` | `reanimatemc.admin` | Show plugin status and integration state |
-| `/rmc version` | `reanimatemc.admin` | Show plugin version |
 | `/rmc config` | `reanimatemc.config` | Open configuration GUI |
 | `/rmc removeGlowingEffect <player>` | `reanimatemc.removeglow` | Remove glow from a player |
 
@@ -140,9 +144,11 @@ Aliases: `/sr` = `/rmc selfrevive`, `/cancelsr` = `/rmc cancelselfrevive`.
 | `reanimatemc.crawl` | true | Toggle crawl while K.O.'d |
 | `reanimatemc.distress` | true | Send distress signals |
 | `reanimatemc.selfrevive` | true | Self-revive while K.O.'d |
+| `reanimatemc.loot` | op | Open a K.O. player's inventory when looting is enabled |
 | `reanimatemc.bypass` | op | Die instantly, bypass K.O. |
 | `reanimatemc.knockout` | op | Force K.O. via command |
-| `reanimatemc.admin` | op | All admin commands |
+| `reanimatemc.admin` | op | Reload, purge and list K.O. sessions |
+| `reanimatemc.config` | op | Edit settings through the menu |
 
 ### NPC Summon
 
@@ -185,19 +191,38 @@ The highest value across all of a player's permissions wins.
 
 ## K.O. System
 
-When a player's health reaches zero:
+Players with `reanimatemc.bypass` (operators by default) take normal lethal
+damage. To test K.O. as an operator, use `/rmc knockout <player>`.
+A held totem gets its normal chance to activate. Cancelling `PlayerKOEvent`
+leaves the original damage event in effect.
+
+On a successful knockout, the following steps apply.
 
 1. Player enters K.O. state; health is set to 1.
-2. Player renders horizontal (prone animation) on both Java and Bedrock.
+2. The plugin requests a swimming pose when prone mode is enabled.
 3. Movement and jumping are blocked server-side (`movement_disabled: true`).
 4. Countdown begins (`knockout.duration_seconds`).
 5. Player can be revived, execute themselves (surrender), or die when the timer expires.
 
+The deadline continues while disconnected. Logging in after it expires
+results in death. Earlier logins resume the original countdown.
+
+### Execution and looting
+
+Left-click repeatedly while staying within four blocks and in sight of the
+same player. A gap of more than 15 ticks interrupts the execution. The default
+total duration is 40 ticks. With `looting.enabled` and `reanimatemc.loot`,
+right-click with an empty main hand while standing to access the inventory.
+The plugin checks access on each inventory action.
+
 ### Revival
 
-A player reviving a teammate must crouch near them while holding the required
-item (`reanimation.required_item`). A progress bar appears in the action bar.
-Items are consumed on success. Post-revival effects (`effects_on_revive`) apply.
+Crouch and right-click a downed teammate with the configured item in your
+main hand. Stay still, crouched and looking at them while the bar fills.
+Success consumes one required item and applies `effects_on_revive`. Manual
+revivals apply `reanimation.cooldown` to the recipient and
+`reanimation.revive_cooldown` to the rescuer (60 seconds each by default).
+Set either value to zero to disable that delay.
 
 When using `/rmc revive <player>`:
 
@@ -216,7 +241,7 @@ To cancel on Bedrock (where sneak-up may not fire in prone state):
 - Tap empty space (RIGHT_CLICK_AIR with empty hand)
 - Any arm-swing gesture
 
-Cancelling a surrender automatically sends a distress signal once.
+Explicitly cancelling a surrender requests a distress signal, subject to the configured cooldown.
 
 ### Crawl Mode
 
@@ -233,7 +258,7 @@ When `knockout.mobs_attack_ko: false`, mobs cannot:
 - Deal melee damage to a K.O.'d player.
 - Hit a K.O.'d player with a projectile.
 
-Mobs that were already targeting the player before K.O. have their target cleared.
+On K.O. the plugin clears existing mob targets within 48 blocks along each axis.
 
 ---
 
@@ -248,8 +273,17 @@ Mobs that were already targeting the player before K.O. have their target cleare
 /rmc summon team <type> <p1> <p2> ...
 ```
 
-When `[player]` is specified the NPC belongs to that player; the summoner pays
-the cost and cooldown. Team summon charges `summon_cost * team_size` via Vault.
+The named player owns the NPC. The summoner pays once per successful,
+distinct recipient. A team command can partially succeed and uses one
+cooldown for the group. Positive prices require Vault and an economy provider.
+The default extension price is 100 currency units per minute, prorated by
+seconds. Set `npc_summon.extend_cost_per_minute` to zero for free extensions.
+Operators and holders of `reanimatemc.summon.overridecost` bypass charges.
+
+When `npc_summon.require_item` is enabled, hold `npc_summon.required_item` in
+either hand. To convert a regular iron golem, crouch and right-click it with
+`npc_summon.item_to_summon_golem` in the main hand. A successful conversion
+consumes one conversion item.
 
 ### Type Comparison
 
@@ -279,7 +313,8 @@ to the nearest hostile mob within `combat_radius`.
 
 ### HEALER — Support Reanimator
 
-All GOLEM capabilities plus:
+The HEALER avoids combat. Its automatic support targets members of the
+owner's scoreboard team. Without a team it can help any nearby player.
 
 - Scans `scan_radius` blocks for any K.O.'d ally and rushes to the nearest one
   without manual assignment.
@@ -324,9 +359,9 @@ Nameplate updates every 2 seconds.
 ### Persistence
 
 `NPCPersistenceManager` saves an absolute expiry timestamp for each active NPC
-on shutdown. On startup, entries whose timestamp has passed are discarded;
-survivors are restored with their correct remaining lifetime. Golems that
-expire while the owner is offline are never restored.
+and its health on a clean shutdown. Valid NPCs are restored when the owner
+is online. Their deadlines keep running across restarts. Permanent summons
+retain their unlimited lifetime.
 
 ### Status and Management
 
@@ -379,7 +414,7 @@ self_revive:
 ## Distress Signal
 
 When sent, broadcasts the player's coordinates to all online players and places
-a glowing marker at their location. Respects `distress.cooldown_seconds` and
+a glowing marker at their location. Respects `knockout.distress.cooldown_seconds` and
 `reanimatemc.distress` permission.
 
 ### Triggers
@@ -387,8 +422,8 @@ a glowing marker at their location. Respects `distress.cooldown_seconds` and
 | Method | Platform | Config key |
 |---|---|---|
 | F key (swap hands) | Java | always active |
-| Q / drop button | Java + Bedrock | `distress.drop_key_trigger` |
-| Double-tap sneak | Bedrock + Java | `distress.bedrock_doubletap_ms` |
+| Q / drop button | Java + Bedrock | `knockout.distress.drop_key_trigger` |
+| Double-tap sneak | Bedrock + Java | `knockout.distress.bedrock_doubletap_ms` |
 | Cancelling surrender | All | automatic |
 | `/rmc distress` | All | pre-added to `allowed_commands` |
 
@@ -471,9 +506,8 @@ softdepend: [ReanimateMC]
 
 ## Language Support
 
-10 languages ship with the plugin. All new keys in v1.2.13 are present in every
-file. `en.yml` and `es.yml` have full translations; other languages have English
-fallback strings marked for community translation.
+Nine languages ship with the plugin. Missing messages fall back to bundled
+English strings. Some translations still contain English messages.
 
 Change language: set `language: "es"` in `config.yml` and run `/rmc reload`.
 Custom translations: copy `lang/en.yml`, rename, translate, set the file name
@@ -485,9 +519,9 @@ Custom translations: copy `lang/en.yml`, rename, translate, set the file name
 
 | Software | Status |
 |---|---|
-| Paper 1.21.4+ | Full support (recommended) |
-| Spigot 1.21+ | Supported; NPC pathfinding limited |
-| Purpur | Compatible |
+| Paper 1.21.4 | Target API for this build |
+| Later Paper releases and Paper forks | Verify on your server version before deploying |
+| Spigot / Bukkit | Unsupported, requires Paper APIs |
 
 Paper is required for `io.papermc.paper.event.entity.EntityKnockbackEvent`
 and the Pathfinder API used by NPC navigation.
@@ -505,7 +539,7 @@ and the Pathfinder API used by NPC navigation.
 | PROTECTOR doesn't die | Old `setHealth(0.5)` floor | Upgrade to 1.2.13 |
 | New config keys missing | Config predates 1.2.13 | Run `/rmc reload`; keys merge automatically |
 | HEALER not healing | Heal aura visible but no HP change? Player is at max HP. Check `periodic_heal_amount` | Increase `periodic_heal_amount` |
-| NPC restored with wrong lifetime | Old persistence format stored relative seconds | Upgrade to 1.2.13; delete `npc_data.yml` once |
+| NPCs missing after restart | Check expiry, owner presence and server logs | Back up `npc_data.yml`, fix any reported format error and restart |
 
 ---
 

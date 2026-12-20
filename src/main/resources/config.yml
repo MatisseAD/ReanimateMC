@@ -31,7 +31,7 @@
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Language for all plugin messages. Available: en, es, fr, de, it, nl, ru, zh, kr, pl, pt
+# Language for all plugin messages. Available: en, es, fr, de, it, ru, zh, kr, pt
 language: "en"
 
 first_run: true
@@ -52,6 +52,7 @@ reanimation:
   health_restored: 4
   # Cooldown (seconds) before the same player can be revived again.
   cooldown: 60
+  # Cooldown (seconds) before the rescuer can manually revive someone else.
   revive_cooldown: 60
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -95,7 +96,12 @@ knockout:
     - msg
     - r
     - help
-    - reanimatemc:help
+    - rmc help
+    - reanimatemc help
+    - selfrevive
+    - sr
+    - cancelselfrevive
+    - cancelsr
     - rmc distress
     - reanimatemc distress
     - rmc selfrevive
@@ -104,6 +110,8 @@ knockout:
     - reanimatemc sr
     - rmc cancelselfrevive
     - rmc cancelsr
+    - reanimatemc cancelselfrevive
+    - reanimatemc cancelsr
 
   # Distress signal settings (sent when a K.O.'d player calls for help).
   distress:
@@ -121,9 +129,9 @@ knockout:
 # EXECUTION SYSTEM
 # ─────────────────────────────────────────────────────────────────────────────
 execution:
-  # Allow players to permanently execute K.O.'d players by holding left-click.
+  # Allow players to permanently execute K.O.'d players by repeatedly attacking at close range.
   enabled: true
-  # How long to hold left-click to execute (in ticks, 40 = 2 seconds).
+  # How long to keep attacking to execute (in ticks, 40 = 2 seconds).
   hold_duration_ticks: 40
   # Broadcast a message to all players when someone is executed.
   message_broadcast: true
@@ -161,7 +169,7 @@ prone:
 # LOOTING SYSTEM
 # ─────────────────────────────────────────────────────────────────────────────
 looting:
-  # Allow other players to loot a K.O.'d player's inventory.
+  # Empty-hand right-click without sneaking. Requires reanimatemc.loot (op by default).
   enabled: true
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -222,17 +230,17 @@ npc_summon:
   max_summons_per_player: 1
   # Seconds before an NPC is dismissed if its owner stays offline.
   offline_timeout: 300
-  # Ticks without movement before the NPC teleports directly to the owner.
+  # One-second behavior ticks without movement before the NPC teleports directly to the owner.
   stuck_ticks_threshold: 5
   # Make all NPCs fully invulnerable to all damage.
   invulnerable: false
-  # Require the player to hold an item to summon any NPC.
+  # Require an item in either hand. During conversion, the main hand holds item_to_summon_golem.
   require_item: false
   required_item: NETHER_STAR
   item_to_summon_golem: GOLD_INGOT
   # HP fraction at which the owner receives a low-HP action-bar warning (0.30 = 30%).
   low_hp_threshold: 0.30
-  # Vault economy cost per 60 seconds when using /rmc extend.
+  # Cost per 60 seconds for /rmc extend. Set to 0 for free extensions without Vault.
   extend_cost_per_minute: 100.0
 
   # ── GOLEM — standard reanimator ──────────────────────────────────────────
